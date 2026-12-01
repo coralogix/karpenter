@@ -34,6 +34,7 @@ import (
 
 	awsv1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
 	awscache "github.com/aws/karpenter-provider-aws/pkg/cache"
+	kubeletcel "github.com/aws/karpenter-provider-aws/pkg/cel"
 	"github.com/aws/karpenter-provider-aws/pkg/fake"
 	awsoptions "github.com/aws/karpenter-provider-aws/pkg/operator/options"
 	"github.com/aws/karpenter-provider-aws/pkg/providers/arczonalshift"
@@ -96,7 +97,11 @@ func exportFromCloudProvider(ctx context.Context, fixture *clusterfixture.Fixtur
 	pricingProvider := pricing.NewDefaultProvider(pricingAPI, ec2Client, cfg.Region, false)
 	subnetProvider := subnet.NewDefaultProvider(ec2Client, cache.New(awscache.DefaultTTL, awscache.DefaultCleanupInterval), cache.New(awscache.AvailableIPAddressTTL, awscache.DefaultCleanupInterval))
 	capacityReservationProvider := capacityreservation.NewProvider(ec2Client, &clock.RealClock{}, cache.New(awscache.DefaultTTL, awscache.DefaultCleanupInterval), cache.New(24*time.Hour, awscache.DefaultCleanupInterval))
-	instanceTypesResolver := instancetype.NewDefaultResolver(cfg.Region)
+	celEnv, err := kubeletcel.NewEnvironment()
+	if err != nil {
+		return nil, fmt.Errorf("creating CEL environment: %w", err)
+	}
+	instanceTypesResolver := instancetype.NewDefaultResolver(cfg.Region, celEnv)
 	placementGroupProvider := placementgroup.NewProvider(ec2Client, cache.New(awscache.DefaultTTL, awscache.DefaultCleanupInterval), cache.New(awscache.PlacementGroupAvailabilityTTL, awscache.DefaultCleanupInterval))
 	itProvider := instancetype.NewDefaultProvider(
 		instanceTypeCache,
@@ -111,6 +116,7 @@ func exportFromCloudProvider(ctx context.Context, fixture *clusterfixture.Fixtur
 		instanceTypesResolver,
 		arczonalshift.NewNoopProvider(),
 		kubeClient,
+		celEnv,
 	)
 	if err := itProvider.UpdateInstanceTypes(ctx); err != nil {
 		return nil, fmt.Errorf("updating instance types: %w", err)
