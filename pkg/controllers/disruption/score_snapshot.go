@@ -70,7 +70,7 @@ func (s *ScoreBasedConsolidation) prepare(ctx context.Context, onlyNodes sets.Se
 
 // A budget that allows no disruptions at all is left out, because BuildDisruptionBudgetMapping already reports it.
 func budgetUsedUpByDisruptionsInProgress(nodes state.StateNodes, nodePools map[string]*v1.NodePool, remainingBudgets map[string]int, clk clock.Clock, reason v1.DisruptionReason) map[string]int {
-	numNodes, disrupting := countBudgetNodes(nodes)
+	numNodes, disrupting := NodePoolStatsFromNodes(nodes, reason)
 	usedUp := map[string]int{}
 	for name, nodePool := range nodePools {
 		if remainingBudgets[name] == 0 && disrupting[name] > 0 && nodePool.MustGetAllowedDisruptions(clk, numNodes[name], reason) > 0 {

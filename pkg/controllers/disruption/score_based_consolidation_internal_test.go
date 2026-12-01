@@ -44,6 +44,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/test"
+	disruptionutils "sigs.k8s.io/karpenter/pkg/utils/disruption"
 )
 
 func TestNodePoolUsesScoreBasedConsolidation(t *testing.T) {
@@ -615,7 +616,7 @@ func scoreBasedTestCandidate(scoreBasedConsolidation bool) *Candidate {
 		},
 		instanceType:             &cloudprovider.InstanceType{Name: "m5.large"},
 		reschedulablePods:        []*corev1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: "pod"}}},
-		DisruptionCost:           PerNodeBaseDisruptionCost + 1,
-		RescheduleDisruptionCost: PerNodeBaseDisruptionCost + 1,
+		DisruptionCost:           disruptionutils.PerNodeBaseDisruptionCost + 1,
+		RescheduleDisruptionCost: disruptionutils.PerNodeBaseDisruptionCost + 1,
 	}
 }

@@ -87,6 +87,9 @@ func (p *Provisioner) NewPreparedSimulationInputs(ctx context.Context, pods []*c
 	if err != nil {
 		return nil, err
 	}
+	// Same default topology spread injection as SchedulerFactory.NewScheduler, applied once to the catalog's own pod
+	// copies so every simulation run sees the injected constraints.
+	scheduling.NewDefaultTopologySpreadInjector(p.kubeClient).Inject(ctx, catalog.pods)
 
 	volumeData, err := p.captureSimulationVolumeData(ctx, catalog)
 	if err != nil {

@@ -88,7 +88,7 @@ var _ = Describe("Shared disruption pacing", func() {
 
 		disruptionPacing = disruption.NewDisruptionPacing(env.Clock)
 		drift := disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, disruptionPacing)
-		disruptionController = disruption.NewController(env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
+		disruptionController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
 			disruption.WithMethods(drift), disruption.WithDisruptionPacing(disruptionPacing))
 
 		ExpectSingletonReconciled(ctx, disruptionController)
@@ -132,8 +132,8 @@ var _ = Describe("Shared disruption pacing", func() {
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
 
 		disruptionPacing = disruption.NewDisruptionPacing(env.Clock)
-		staticDrift := disruption.NewStaticDrift(cluster, prov, cloudProvider, disruptionPacing)
-		disruptionController = disruption.NewController(env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
+		staticDrift := disruption.NewStaticDrift(cluster, prov, cloudProvider, recorder, disruptionPacing)
+		disruptionController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
 			disruption.WithMethods(staticDrift), disruption.WithDisruptionPacing(disruptionPacing))
 
 		ExpectSingletonReconciled(ctx, disruptionController)
@@ -158,7 +158,7 @@ var _ = Describe("Shared disruption pacing", func() {
 
 		disruptionPacing = disruption.NewDisruptionPacing(env.Clock)
 		drift := disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, disruptionPacing)
-		disruptionController = disruption.NewController(env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
+		disruptionController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
 			disruption.WithMethods(drift), disruption.WithDisruptionPacing(disruptionPacing))
 
 		ExpectSingletonReconciled(ctx, disruptionController)

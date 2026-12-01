@@ -50,7 +50,7 @@ func (c *Controller) dispatchCommands(ctx context.Context, method Method, comman
 		return false, nil
 	}
 
-	results := c.startCommands(ctx, method, commands, accepted, c.queue.StartCommand)
+	results := c.startCommands(ctx, commands, accepted, c.queue.StartCommand)
 	successfulStarts, errs, started := c.collectCommandResults(method, results)
 	if paced {
 		c.disruptionPacing.ChargePass(successfulStarts)
@@ -89,7 +89,7 @@ func (c *Controller) admitCommands(ctx context.Context, method Method, commands 
 	return accepted, nil
 }
 
-func (c *Controller) startCommands(ctx context.Context, method Method, commands []Command, accepted []int, startCommand func(context.Context, *Command) error) []commandStartResult {
+func (c *Controller) startCommands(ctx context.Context, commands []Command, accepted []int, startCommand func(context.Context, *Command) error) []commandStartResult {
 	results := make([]commandStartResult, len(accepted))
 	for i, index := range accepted {
 		results[i].command = &commands[index]
@@ -100,10 +100,8 @@ func (c *Controller) startCommands(ctx context.Context, method Method, commands 
 
 		command.CreationTimestamp = c.clock.Now()
 		command.ID = uuid.New()
+		// StartCommand releases the static reservations of a command that fails to start.
 		if err := startCommand(ctx, &command); err != nil {
-			if staticDrift, ok := method.(*StaticDrift); ok && !command.staticNodeCountReservationHandedOff {
-				c.releaseStaticNodeCountReservation(staticDrift, command)
-			}
 			observeEvacuationDuration(&command, c.clock)
 			results[i].err = fmt.Errorf("disrupting candidates, %w", err)
 			return
@@ -192,16 +190,8 @@ func listManagedNodePools(ctx context.Context, reader client.Reader, cp cloudpro
 }
 
 func (c *Controller) releaseStaticNodeCountReservation(method *StaticDrift, command Command) {
-	if method == nil || len(command.Candidates) == 0 {
+	if method == nil {
 		return
 	}
-	counts := map[string]int64{}
-	for _, candidate := range command.Candidates {
-		if candidate != nil && candidate.NodePool != nil {
-			counts[candidate.NodePool.Name]++
-		}
-	}
-	for poolName, count := range counts {
-		c.cluster.NodePoolState.ReleaseNodeCount(poolName, count)
-	}
+	releaseStaticReservations(c.cluster, &command)
 }

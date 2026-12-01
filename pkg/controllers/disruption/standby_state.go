@@ -32,6 +32,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
+	disruptionutils "sigs.k8s.io/karpenter/pkg/utils/disruption"
 	"sigs.k8s.io/karpenter/pkg/utils/standby"
 )
 
@@ -44,7 +45,8 @@ var (
 			Name:      "standby_nodes",
 			Help:      "The number of standby nodes in a score-based NodePool. Labeled by NodePool.",
 		},
-		[]string{metrics.NodePoolLabel},
+		[]opmetrics.Label{metrics.NodePool},
+		opmetrics.Alpha,
 	)
 	standbyNodesMetricStore = metrics.NewStore()
 )
@@ -109,7 +111,7 @@ func repairStandbyNode(ctx context.Context, kubeClient client.Client, recorder e
 	if err != nil {
 		return err
 	}
-	if computeRescheduleDisruptionCost(ctx, reschedulable) > PerNodeBaseDisruptionCost {
+	if disruptionutils.ComputeRescheduleDisruptionCost(ctx, reschedulable) > disruptionutils.PerNodeBaseDisruptionCost {
 		return clearStandby()
 	}
 	if _, hasTS := standby.Timestamp(node.Node); !hasTS {

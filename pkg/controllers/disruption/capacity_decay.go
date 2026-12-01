@@ -60,7 +60,8 @@ var (
 			Name:      "reclamation_kept_cpu",
 			Help:      "The kept capacity in CPU cores of a NodePool with capacity decay on. Labeled by NodePool.",
 		},
-		[]string{metrics.NodePoolLabel},
+		[]opmetrics.Label{metrics.NodePool},
+		opmetrics.Alpha,
 	)
 	keptCPUMetricStore = metrics.NewStore()
 )

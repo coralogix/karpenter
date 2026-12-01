@@ -57,7 +57,8 @@ var (
 			Name:      "evacuated_total",
 			Help:      "Number of nodeclaims evacuated and handed to standby. Labeled by NodePool and capacity type.",
 		},
-		[]string{metrics.NodePoolLabel, metrics.CapacityTypeLabel},
+		[]opmetrics.Label{metrics.NodePool, metrics.CapacityType},
+		opmetrics.Alpha,
 	)
 	EvacuationDurationSeconds = opmetrics.NewPrometheusHistogram(
 		crmetrics.Registry,
@@ -68,7 +69,8 @@ var (
 			Help:      "Duration of evacuation commands from start until every source is standby, or until the command fails. Labeled by outcome.",
 			Buckets:   metrics.DurationBuckets(),
 		},
-		[]string{evacuationOutcomeLabel},
+		[]opmetrics.Label{{Name: evacuationOutcomeLabel, Help: "Whether the evacuation command succeeded or failed."}},
+		opmetrics.Alpha,
 	)
 )
 
@@ -109,7 +111,7 @@ func (q *Queue) evacuate(ctx context.Context, cmd *Command) error {
 //nolint:gocyclo
 func (q *Queue) evacuateSource(ctx context.Context, cmd *Command, candidate *Candidate) error {
 	if cmd.evacuationProgressByProviderID[candidate.ProviderID()] != evacuationStandby {
-		pods, err := nodeutils.GetPods(ctx, q.kubeClient, candidate.Node)
+		pods, err := nodeutils.GetPods(ctx, q.kubeClient, candidate.Node.Name)
 		if err != nil {
 			return fmt.Errorf("listing evacuation pods, %w", err)
 		}

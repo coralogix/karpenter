@@ -65,7 +65,8 @@ var (
 			Name:      "score_based_move_evaluations_total",
 			Help:      "Number of moves simulated by score-based consolidation, by the search and by batch growth. Labeled by result.",
 		},
-		[]string{moveEvaluationResultLabel},
+		[]opmetrics.Label{{Name: moveEvaluationResultLabel, Help: "The outcome of simulating the move, e.g. `feasible` or `no_savings`."}},
+		opmetrics.Alpha,
 	)
 	ScoreBasedMovesSelectedTotal = opmetrics.NewPrometheusCounter(
 		crmetrics.Registry,
@@ -75,7 +76,8 @@ var (
 			Name:      "score_based_moves_selected_total",
 			Help:      "Number of moves chosen by score-based consolidation after validation. Labeled by move kind.",
 		},
-		[]string{moveKindLabel},
+		[]opmetrics.Label{{Name: moveKindLabel, Help: "The kind of move: `single`, `batch` or `pair`."}},
+		opmetrics.Alpha,
 	)
 )
 

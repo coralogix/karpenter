@@ -34,7 +34,7 @@ func TestSuccessfulStartAccountingUsesHandedOffCommand(t *testing.T) {
 	}}
 	controller := &Controller{clock: clk}
 	var handedOff *Command
-	results := controller.startCommands(context.Background(), nil, []Command{command}, []int{0}, func(_ context.Context, cmd *Command) error {
+	results := controller.startCommands(context.Background(), []Command{command}, []int{0}, func(_ context.Context, cmd *Command) error {
 		handedOff = cmd
 		// Queue.StartCommand can shrink Candidates after accepting only some deletes.
 		cmd.Candidates = cmd.Candidates[:1]

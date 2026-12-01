@@ -41,6 +41,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
 	"sigs.k8s.io/karpenter/pkg/operator/injection"
+	disruptionutils "sigs.k8s.io/karpenter/pkg/utils/disruption"
 	"sigs.k8s.io/karpenter/pkg/utils/pdb"
 	"sigs.k8s.io/karpenter/pkg/utils/standby"
 )
@@ -159,7 +160,7 @@ func (l *StandbyLoop) buildCandidates(ctx context.Context, nodePoolMap map[strin
 // delay or prevent marking.
 func mayBeStandbyWork(n *state.StateNode, nodePoolMap map[string]*v1.NodePool) bool {
 	return scoreBasedStandbyPool(nodePoolMap[n.Labels()[v1.NodePoolLabelKey]]) &&
-		(standby.HasStandbyTaint(n.Node) || n.DisruptionCost() <= PerNodeBaseDisruptionCost)
+		(standby.HasStandbyTaint(n.Node) || n.DisruptionCost() <= disruptionutils.PerNodeBaseDisruptionCost)
 }
 
 func (l *StandbyLoop) disrupt(ctx context.Context, m Method, candidates []*Candidate) (bool, error) {

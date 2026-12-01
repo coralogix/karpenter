@@ -37,8 +37,12 @@ const (
 	InvalidSimulationMaxCapacity = "InvalidSimulationMaxCapacity"
 	Nominated                    = "Nominated"
 
-	// node/health
+	// node repair
 	NodeRepairBlocked = "NodeRepairBlocked"
+
+	// nodeclaim/reboot
+	RebootObserved = "RebootObserved"
+	RebootFailed   = "RebootFailed"
 
 	// node/termination/terminator
 	Disrupted                      = "Disrupted"

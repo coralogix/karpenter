@@ -103,13 +103,13 @@ func TestSimulationMaxCapacityPreservesEffectiveOverheadAndDoesNotMutateAllocata
 				scheduling.NewRequirement(corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, "test-zone"),
 			),
 			CapacityOverride: corev1.ResourceList{
-				corev1.ResourceCPU:    resource.MustParse("8"),
-				corev1.ResourceMemory: resource.MustParse("32Gi"),
+				corev1.ResourceCPU:    resource.MustParse("104"),
+				corev1.ResourceMemory: resource.MustParse("544Gi"),
 			},
 			OverheadOverride: &cloudprovider.InstanceTypeOverhead{
 				SystemReserved: corev1.ResourceList{
-					corev1.ResourceCPU:    resource.MustParse("2"),
-					corev1.ResourceMemory: resource.MustParse("8Gi"),
+					corev1.ResourceCPU:    resource.MustParse("6"),
+					corev1.ResourceMemory: resource.MustParse("40Gi"),
 				},
 			},
 		}},

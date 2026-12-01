@@ -170,7 +170,7 @@ var _ = Describe("Non-empty node disruption pacing", func() {
 
 		cmds := queue.GetCommands()
 		Expect(cmds).To(HaveLen(1))
-		Expect(cmds[0].ConsolidationType()).To(Equal(disruption.MultiNodeConsolidationType))
+		Expect(cmds[0].ConsolidationType()).To(Equal(disruption.MultiNodeConsolidationType.Name))
 		Expect(cmds[0].Candidates).To(HaveLen(2))
 
 		*queue = lo.FromPtr(disruption.NewQueue(env.Client, recorder, cluster, env.Clock, prov))
@@ -215,7 +215,7 @@ var _ = Describe("Non-empty node disruption pacing", func() {
 		// Isolate drift so this test exercises its empty-candidate path directly.
 		disruptionPacing = disruption.NewDisruptionPacing(env.Clock)
 		drift := disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, disruptionPacing)
-		disruptionController = disruption.NewController(env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
+		disruptionController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
 			disruption.WithMethods(drift), disruption.WithDisruptionPacing(disruptionPacing))
 
 		ExpectSingletonReconciled(ctx, disruptionController)
@@ -290,6 +290,6 @@ var _ = Describe("Non-empty node disruption pacing", func() {
 		cmds := queue.GetCommands()
 		Expect(cmds).To(HaveLen(1))
 		Expect(cmds[0].Candidates).To(HaveLen(1))
-		Expect(cmds[0].ConsolidationType()).To(Equal(disruption.SingleNodeConsolidationType))
+		Expect(cmds[0].ConsolidationType()).To(Equal(disruption.SingleNodeConsolidationType.Name))
 	})
 })

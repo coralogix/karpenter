@@ -20,11 +20,11 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
-	"sigs.k8s.io/karpenter/pkg/utils/resources"
 )
 
 // SimulationMaxCapacityAnnotationKey is an opt-in NodePool annotation that
@@ -64,7 +64,7 @@ func parseSimulationMaxCapacity(value string) (corev1.ResourceList, error) {
 func capAllocatable(instanceType *cloudprovider.InstanceType, group cloudprovider.AllocatableOfferings, capacityCeiling corev1.ResourceList) corev1.ResourceList {
 	capacity := instanceType.Capacity
 	if len(group.Offerings) > 0 && len(group.Offerings[0].CapacityOverride) > 0 {
-		capacity = resources.Merge(capacity, group.Offerings[0].CapacityOverride)
+		capacity = lo.Assign(capacity, group.Offerings[0].CapacityOverride)
 	}
 	allocatable := group.Allocatable.DeepCopy()
 	for resourceName, ceiling := range capacityCeiling {

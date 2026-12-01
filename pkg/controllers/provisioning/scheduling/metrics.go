@@ -29,7 +29,9 @@ import (
 )
 
 const (
-	ControllerLabel                  = "controller"
+	// ControllerLabel is an alias for the shared controller dimension. Its
+	// canonical description (help text) lives on metrics.Controller.
+	ControllerLabel                  = metrics.ControllerLabel
 	schedulingIDLabel                = "scheduling_id"
 	schedulerSubsystem               = "scheduler"
 	newSchedulerPhaseLabel           = "phase"
@@ -40,6 +42,19 @@ const (
 	PhaseTopologyUpdate              = "topology_update"
 	PhaseCountDomains                = "count_domains"
 )
+
+// SchedulingID describes the scheduling_id dimension. It is co-located here
+// because its value is a package-local runtime UUID.
+var SchedulingID = opmetrics.Label{
+	Name: schedulingIDLabel,
+	Help: "A unique identifier for a scheduling simulation run.",
+}
+
+// NewSchedulerPhase describes the phase dimension of NewSchedulerPhaseDurationSeconds.
+var NewSchedulerPhase = opmetrics.Label{
+	Name: newSchedulerPhaseLabel,
+	Help: "The NewScheduler phase being measured, e.g. `new_topology`.",
+}
 
 // MeasureNewSchedulerPhase records a phase metric and span. Use the returned context only for
 // work inside the phase; pass the original ctx when starting sibling phases.
@@ -58,7 +73,8 @@ var (
 			Help:      "Duration of phases within NewScheduler in seconds. Labeled by phase.",
 			Buckets:   metrics.DurationBuckets(),
 		},
-		[]string{newSchedulerPhaseLabel},
+		[]opmetrics.Label{NewSchedulerPhase},
+		opmetrics.Alpha,
 	)
 	DurationSeconds = opmetrics.NewPrometheusHistogram(
 		crmetrics.Registry,
@@ -69,9 +85,10 @@ var (
 			Help:      "Duration of scheduling simulations used for deprovisioning and provisioning in seconds.",
 			Buckets:   metrics.DurationBuckets(),
 		},
-		[]string{
-			ControllerLabel,
+		[]opmetrics.Label{
+			metrics.Controller,
 		},
+		opmetrics.GA,
 	)
 	QueueDepth = opmetrics.NewPrometheusGauge(
 		crmetrics.Registry,
@@ -81,10 +98,11 @@ var (
 			Name:      "queue_depth",
 			Help:      "The number of pods currently waiting to be scheduled.",
 		},
-		[]string{
-			ControllerLabel,
-			schedulingIDLabel,
+		[]opmetrics.Label{
+			metrics.Controller,
+			SchedulingID,
 		},
+		opmetrics.Beta,
 	)
 	UnfinishedWorkSeconds = opmetrics.NewPrometheusGauge(
 		crmetrics.Registry,
@@ -94,10 +112,11 @@ var (
 			Name:      "unfinished_work_seconds",
 			Help:      "How many seconds of work has been done that is in progress and hasn't been observed by scheduling_duration_seconds.",
 		},
-		[]string{
-			ControllerLabel,
-			schedulingIDLabel,
+		[]opmetrics.Label{
+			metrics.Controller,
+			SchedulingID,
 		},
+		opmetrics.Alpha,
 	)
 	IgnoredPodCount = opmetrics.NewPrometheusGauge(
 		crmetrics.Registry,
@@ -107,7 +126,8 @@ var (
 			Name:      "ignored_pods_count",
 			Help:      "Number of pods ignored during scheduling by Karpenter",
 		},
-		[]string{},
+		[]opmetrics.Label{},
+		opmetrics.Alpha,
 	)
 	UnschedulablePodsCount = opmetrics.NewPrometheusGauge(
 		crmetrics.Registry,
@@ -117,9 +137,10 @@ var (
 			Name:      "unschedulable_pods_count",
 			Help:      "The number of unschedulable Pods.",
 		},
-		[]string{
-			ControllerLabel,
+		[]opmetrics.Label{
+			metrics.Controller,
 		},
+		opmetrics.Alpha,
 	)
 	PendingPodsByEffectiveZone = opmetrics.NewPrometheusGauge(
 		crmetrics.Registry,
@@ -129,9 +150,10 @@ var (
 			Name:      "pending_pods_by_effective_zone_count",
 			Help:      "Pending pods dimensioned by effective zone constraint, or the intersection of pod-level zone signals, volume topology (PVC zones), and topology constraints. Values: specific zone name (e.g., 'us-west-2a'), 'flexible' (multiple zones), or 'none' (no valid intersection).",
 		},
-		[]string{
-			ControllerLabel,
-			"zone",
+		[]opmetrics.Label{
+			metrics.Controller,
+			metrics.Zone,
 		},
+		opmetrics.Alpha,
 	)
 )

@@ -56,6 +56,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/metrics"
 	"sigs.k8s.io/karpenter/pkg/operator/injection"
 	utilscontroller "sigs.k8s.io/karpenter/pkg/utils/controller"
+	nodeclaimutils "sigs.k8s.io/karpenter/pkg/utils/nodeclaim"
 	"sigs.k8s.io/karpenter/pkg/utils/pretty"
 	"sigs.k8s.io/karpenter/pkg/utils/standby"
 )
@@ -165,8 +166,8 @@ func (q *Queue) Reconcile(ctx context.Context, nodeClaim *v1.NodeClaim) (reconci
 		})
 		DisruptionQueueFailuresTotal.Add(float64(len(failedLaunches)), map[string]string{
 			decisionLabel:          string(cmd.Decision()),
-			metrics.ReasonLabel:    pretty.ToSnakeCase(string(cmd.Reason())),
-			ConsolidationTypeLabel: string(cmd.Decision()),
+			metrics.ReasonLabel:    strings.ToLower(string(cmd.Reason())),
+			ConsolidationTypeLabel: cmd.ConsolidationType(),
 		})
 		stateNodes := lo.Map(cmd.Candidates, func(c *Candidate, _ int) *state.StateNode { return c.StateNode })
 		multiErr := multierr.Combine(err, state.RequireNoScheduleTaint(ctx, q.kubeClient, false, stateNodes...))
@@ -246,6 +247,26 @@ func (q *Queue) waitOrTerminate(ctx context.Context, cmd *Command) (err error) {
 	// then the termination controller will handle the eventual deletion of the nodes.
 	errs := make([]error, len(cmd.Candidates))
 	workqueue.ParallelizeUntil(ctx, len(cmd.Candidates), len(cmd.Candidates), func(i int) {
+		// A candidate may carry an explicit drain bound (repair sets one). After any required replacements are ready,
+		// stamp the absolute termination deadline immediately before requesting deletion so replacement-launch latency
+		// doesn't erode the grace window. The candidate bound may tighten an existing deadline but never extend it.
+		if tgp := cmd.Candidates[i].TerminationGracePeriod; tgp != nil {
+			deadline := q.clock.Now().Add(*tgp)
+			if err := retry.OnError(retry.DefaultBackoff, errors.IsConflict, func() error {
+				stored := &v1.NodeClaim{}
+				if err := q.kubeClient.Get(ctx, client.ObjectKeyFromObject(cmd.Candidates[i].NodeClaim), stored); err != nil {
+					return client.IgnoreNotFound(err)
+				}
+				if err := nodeclaimutils.TightenTerminationTimestampAnnotation(ctx, q.kubeClient, stored, deadline); err != nil {
+					return err
+				}
+				cmd.Candidates[i].NodeClaim = stored
+				return nil
+			}); err != nil {
+				errs[i] = err
+				return
+			}
+		}
 		if err := retry.OnError(retry.DefaultBackoff, func(err error) bool { return client.IgnoreNotFound(err) != nil }, func() error {
 			return q.kubeClient.Delete(ctx, cmd.Candidates[i].NodeClaim)
 		}); err != nil {
@@ -253,15 +274,48 @@ func (q *Queue) waitOrTerminate(ctx context.Context, cmd *Command) (err error) {
 			return
 		}
 		q.recorder.Publish(disruptionevents.Terminating(cmd.Candidates[i].Node, cmd.Candidates[i].NodeClaim, string(cmd.Reason()))...)
-		metrics.NodeClaimsDisruptedTotal.Inc(map[string]string{
-			metrics.ReasonLabel:       pretty.ToSnakeCase(string(cmd.Reason())),
-			metrics.NodePoolLabel:     cmd.Candidates[i].NodeClaim.Labels[v1.NodePoolLabelKey],
-			metrics.CapacityTypeLabel: cmd.Candidates[i].NodeClaim.Labels[v1.CapacityTypeLabelKey],
-		})
+		recordCandidateDisrupted(cmd, cmd.Candidates[i])
 	})
 	// If there were any deletion failures, we should requeue.
 	// In the case where we requeue, but the timeout for the command is reached, we'll mark this as a failure.
 	return multierr.Combine(errs...)
+}
+
+// recordCandidateDisrupted records the per-NodeClaim and per-pod disruption metrics for a candidate the command is
+// disrupting.
+func recordCandidateDisrupted(cmd *Command, candidate *Candidate) {
+	// Drift also flows through this queue, so only report a policy for consolidation.
+	consolidationPolicy := ""
+	if cmd.ConsolidationType() != "" {
+		consolidationPolicy = pretty.ToSnakeCase(string(candidate.NodePool.Spec.Disruption.ConsolidationPolicy))
+	}
+	labels := map[string]string{
+		metrics.ReasonLabel:              strings.ToLower(string(cmd.Reason())),
+		metrics.NodePoolLabel:            candidate.NodeClaim.Labels[v1.NodePoolLabelKey],
+		metrics.CapacityTypeLabel:        candidate.NodeClaim.Labels[v1.CapacityTypeLabelKey],
+		metrics.ConsolidationPolicyLabel: consolidationPolicy,
+		metrics.TerminationModeLabel:     nodeclaimutils.DisruptionTerminationMode(candidate.NodeClaim),
+	}
+	metrics.NodeClaimsDisruptedTotal.Inc(labels)
+	metrics.PodsDisruptionInitiatedTotal.Add(float64(len(candidate.reschedulablePods)), labels)
+	// Repair records the policy result on the candidate; emit the per-condition/per-image unhealthy-disrupted metric
+	// when the disruption is carried out, not at command production, so an abandoned command doesn't over-count.
+	if condition := candidate.RepairPolicyResult.Condition; cmd.Reason() == v1.DisruptionReasonUnhealthy && condition != "" {
+		// Termination mode reflects the drain bound repair actually applied (candidate.TerminationGracePeriod),
+		// not the NodeClaim's own Spec.TGP — a forceful (0) or bounded policy overrides it. nil means repair
+		// inherited the NodeClaim's mode.
+		mode := nodeclaimutils.DisruptionTerminationMode(candidate.NodeClaim)
+		if tgp := candidate.TerminationGracePeriod; tgp != nil {
+			mode = lo.Ternary(*tgp <= 0, metrics.TerminationModeForceful, metrics.TerminationModeEventual)
+		}
+		NodeClaimsUnhealthyDisruptedTotal.Inc(map[string]string{
+			conditionLabel:               pretty.ToSnakeCase(string(condition)),
+			metrics.NodePoolLabel:        candidate.NodeClaim.Labels[v1.NodePoolLabelKey],
+			metrics.CapacityTypeLabel:    candidate.NodeClaim.Labels[v1.CapacityTypeLabelKey],
+			imageIDLabel:                 candidate.NodeClaim.Status.ImageID,
+			metrics.TerminationModeLabel: mode,
+		})
+	}
 }
 
 // markDisrupted taints the node and adds the Disrupted condition to the NodeClaim for a candidate that is about to be disrupted
@@ -304,12 +358,6 @@ func (q *Queue) markDisrupted(ctx context.Context, cmd *Command) ([]*Candidate, 
 
 // createReplacementNodeClaims creates replacement NodeClaims
 func (q *Queue) createReplacementNodeClaims(ctx context.Context, cmd *Command) error {
-	for _, replacement := range cmd.Replacements {
-		if replacement != nil && replacement.NodeClaim != nil && replacement.IsStaticNodeClaim {
-			cmd.staticNodeCountReservationHandedOff = true
-			break
-		}
-	}
 	nodeClaimNames, err := q.provisioner.CreateNodeClaims(ctx, lo.Map(cmd.Replacements, func(r *Replacement, _ int) *pscheduling.NodeClaim { return r.NodeClaim }), provisioning.WithReason(strings.ToLower(string(cmd.Reason()))))
 	if err != nil {
 		return err
@@ -329,7 +377,15 @@ func (q *Queue) createReplacementNodeClaims(ctx context.Context, cmd *Command) e
 // 2. Reactivate standby destination nodes
 // 3. Spin up replacement nodes
 // 4. Add Command to the queue to wait to delete the candidates.
+//
+//nolint:gocyclo
 func (q *Queue) StartCommand(ctx context.Context, cmd *Command) (err error) {
+	queueOwnsStaticReservation := true
+	defer func() {
+		if queueOwnsStaticReservation {
+			releaseStaticReservations(q.cluster, cmd)
+		}
+	}()
 	log.FromContext(ctx).WithValues(append([]any{
 		"command", cmd.String(),
 	}, cmd.LogValues()...)...).Info("disrupting node(s)")
@@ -339,8 +395,12 @@ func (q *Queue) StartCommand(ctx context.Context, cmd *Command) (err error) {
 		return q.executeStandbyMarking(ctx, cmd)
 	}
 
-	// Checking and recording the candidates is one step, so two commands cannot both take a node (ADR-0012).
 	providerIDs := cmd.providerIDs()
+	if cmd.Decision() == RebootDecision {
+		return q.recordReboot(cmd, providerIDs)
+	}
+
+	// Checking and recording the candidates is one step, so two commands cannot both take a node (ADR-0012).
 	if !q.hold(cmd, providerIDs) {
 		return fmt.Errorf("candidate is being disrupted")
 	}
@@ -368,6 +428,8 @@ func (q *Queue) StartCommand(ctx context.Context, cmd *Command) (err error) {
 		return serrors.Wrap(fmt.Errorf("reactivating standby destinations, %w", err), "command-id", cmd.ID)
 	}
 
+	// From this point onward the provisioner releases static reservations whether creation succeeds or fails.
+	queueOwnsStaticReservation = false
 	if err := q.createReplacementNodeClaims(ctx, cmd); err != nil {
 		// If we failed to launch the replacement, don't disrupt.  If this is some permanent failure,
 		// we don't want to disrupt workloads with no way to provision new nodes for them.
@@ -398,7 +460,19 @@ func (q *Queue) StartCommand(ctx context.Context, cmd *Command) (err error) {
 	q.source <- event.TypedGenericEvent[*v1.NodeClaim]{Object: cmd.Candidates[0].NodeClaim}
 
 	// An action is only performed and pods/nodes are only disrupted after a successful add to the queue
-	q.recordCommandPerformed(cmd)
+	q.recordDecisionPerformed(cmd)
+	return nil
+}
+
+// recordReboot records a reboot command, which is already handed off to its controller, so only its metrics are recorded.
+func (q *Queue) recordReboot(cmd *Command, providerIDs []string) error {
+	if q.HasAny(providerIDs...) {
+		return fmt.Errorf("candidate is being disrupted")
+	}
+	for _, candidate := range cmd.Candidates {
+		recordCandidateDisrupted(cmd, candidate)
+	}
+	q.recordDecisionPerformed(cmd)
 	return nil
 }
 
@@ -410,11 +484,11 @@ func (q *Queue) executeStandbyMarking(ctx context.Context, cmd *Command) error {
 	if err := multierr.Combine(errs...); err != nil {
 		return serrors.Wrap(fmt.Errorf("marking standby, %w", err), "command-id", cmd.ID)
 	}
-	q.recordCommandPerformed(cmd)
+	q.recordDecisionPerformed(cmd)
 	return nil
 }
 
-func (q *Queue) recordCommandPerformed(cmd *Command) {
+func (q *Queue) recordDecisionPerformed(cmd *Command) {
 	nodePools := lo.Uniq(lo.Map(cmd.Candidates, func(c *Candidate, _ int) string {
 		return c.NodePool.Name
 	}))
@@ -425,6 +499,13 @@ func (q *Queue) recordCommandPerformed(cmd *Command) {
 			metrics.ReasonLabel:    strings.ToLower(string(cmd.Reason())),
 			ConsolidationTypeLabel: cmd.ConsolidationType(),
 		})
+		if cmd.TerminateFirstReason != "" {
+			TerminateFirstDecisionsTotal.Inc(map[string]string{
+				metrics.NodePoolLabel:     nodePool,
+				metrics.ReasonLabel:       strings.ToLower(string(cmd.Reason())),
+				terminateFirstReasonLabel: string(cmd.TerminateFirstReason),
+			})
+		}
 	}
 	DecisionsPerformedTotal.Inc(map[string]string{
 		decisionLabel:          string(cmd.Decision()),
@@ -458,6 +539,18 @@ func (q *Queue) release(cmd *Command, providerIDs ...string) {
 		if q.ProviderIDToCommand[id] == cmd {
 			delete(q.ProviderIDToCommand, id)
 		}
+	}
+}
+
+// releaseStaticReservations releases the static NodePool node-count reservations held for the command's replacements.
+func releaseStaticReservations(cluster *state.Cluster, cmd *Command) {
+	staticReplacements := lo.Filter(cmd.Replacements, func(replacement *Replacement, _ int) bool {
+		return replacement.IsStaticNodeClaim
+	})
+	for nodePoolName, replacements := range lo.GroupBy(staticReplacements, func(replacement *Replacement) string {
+		return replacement.NodePoolName
+	}) {
+		cluster.NodePoolState.ReleaseNodeCount(nodePoolName, int64(len(replacements)))
 	}
 }
 

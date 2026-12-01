@@ -108,7 +108,7 @@ var _ = Describe("Simulation max capacity", func() {
 				Expect(err).To(Succeed())
 				candidates = append(candidates, candidate)
 			}
-			results, err := disruption.SimulateScheduling(ctx, env.Client, cluster, prov, env.Clock, recorder, []pscheduling.Options{pscheduling.IsConsolidationSimulation}, candidates...)
+			results, err := disruption.SimulateScheduling(ctx, env.Client, cluster, prov, env.Clock, recorder, []pscheduling.Options{pscheduling.IsConsolidationSimulation}, disruption.SimulationOptions{}, candidates...)
 			Expect(err).To(Succeed())
 			return results
 		}

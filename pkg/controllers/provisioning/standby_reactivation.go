@@ -49,6 +49,26 @@ const (
 	StandbyOutcomeRepaired    = "repaired"
 )
 
+var (
+	standbyReactivationSource = opmetrics.Label{
+		Name: standbyReactivationSourceLabel,
+		Help: "The decision that reactivated the standby node.",
+		Values: []opmetrics.Value{
+			{Name: StandbyReactivationSourceProvisioning, Help: "Provisioning placed pending pods on the node."},
+			{Name: StandbyReactivationSourceDisruption, Help: "A disruption command placed pods on the node."},
+		},
+	}
+	standbyOutcome = opmetrics.Label{
+		Name: standbyOutcomeLabel,
+		Help: "How standby ended.",
+		Values: []opmetrics.Value{
+			{Name: StandbyOutcomeReactivated, Help: "The node was reactivated."},
+			{Name: StandbyOutcomeReclaimed, Help: "The node was reclaimed."},
+			{Name: StandbyOutcomeRepaired, Help: "The node was repaired."},
+		},
+	}
+)
+
 var StandbyReactivatedTotal = opmetrics.NewPrometheusCounter(
 	crmetrics.Registry,
 	prometheus.CounterOpts{
@@ -57,7 +77,8 @@ var StandbyReactivatedTotal = opmetrics.NewPrometheusCounter(
 		Name:      "standby_reactivated_total",
 		Help:      "Number of standby nodes reactivated. Labeled by NodePool and the decision that reactivated them.",
 	},
-	[]string{metrics.NodePoolLabel, standbyReactivationSourceLabel},
+	[]opmetrics.Label{metrics.NodePool, standbyReactivationSource},
+	opmetrics.Alpha,
 )
 
 var StandbyDurationSeconds = opmetrics.NewPrometheusHistogram(
@@ -69,7 +90,8 @@ var StandbyDurationSeconds = opmetrics.NewPrometheusHistogram(
 		Help:      "Time nodes spent in standby, observed when standby ends. Labeled by NodePool and how standby ended.",
 		Buckets:   []float64{5, 15, 30, 60, 120, 180, 300, 480, 600, 900, 1200, 1800, 2700, 3600, 7200},
 	},
-	[]string{metrics.NodePoolLabel, standbyOutcomeLabel},
+	[]opmetrics.Label{metrics.NodePool, standbyOutcome},
+	opmetrics.Alpha,
 )
 
 // ObserveStandbyDuration records how long a node that is leaving standby has been in standby. Nodes without the standby

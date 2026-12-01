@@ -68,6 +68,7 @@ func prepareExistingNode(n *state.StateNode, taints []v1.Taint, daemonResources 
 	// Work on a copy since the daemon resource map may be shared by the
 	// baseline or by another node preparation.
 	daemonResources = daemonResources.DeepCopy()
+	// the remaining daemonResources to schedule are the total daemonResources minus what has already scheduled
 	resources.SubtractFrom(daemonResources, n.DaemonSetRequests())
 	for k, v := range daemonResources {
 		if v.AsApproximateFloat64() < 0 {
@@ -78,6 +79,12 @@ func prepareExistingNode(n *state.StateNode, taints []v1.Taint, daemonResources 
 	available := n.Available()
 	requirements := scheduling.NewLabelRequirements(n.Labels())
 	requirements.Add(scheduling.NewRequirement(v1.LabelHostname, v1.NodeSelectorOpIn, n.HostName()))
+	volumeUsage := cloneVolumeUsage(n.VolumeUsage())
+	if instanceType != nil {
+		for driver, limit := range instanceType.VolumeAttachmentLimits {
+			volumeUsage.AddFallbackLimit(driver, limit)
+		}
+	}
 	return &preparedExistingNode{
 		stateNode:               n,
 		cachedAvailable:         available,
@@ -85,7 +92,7 @@ func prepareExistingNode(n *state.StateNode, taints []v1.Taint, daemonResources 
 		remainingResources:      resources.Subtract(available, daemonResources),
 		requirements:            requirements,
 		hostPortUsage:           cloneHostPortUsage(n.HostPortUsage()),
-		volumeUsage:             cloneVolumeUsage(n.VolumeUsage()),
+		volumeUsage:             volumeUsage,
 		instanceType:            instanceType,
 		isUnderConsolidateAfter: isUnderConsolidateAfter,
 		price:                   NodePrice(n, instanceType),
