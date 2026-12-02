@@ -54,6 +54,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/utils/disruption"
 	"sigs.k8s.io/karpenter/pkg/utils/pod"
 	"sigs.k8s.io/karpenter/pkg/utils/resources"
+	"sigs.k8s.io/karpenter/pkg/utils/standby"
 )
 
 type ReservedOfferingMode int
@@ -139,103 +140,187 @@ var IsConsolidationSimulation = func(opts *options) {
 	opts.enforceConsolidateAfter = true
 }
 
-func NewScheduler(
-	ctx context.Context,
-	kubeClient client.Client,
-	nodePools []*v1.NodePool,
-	cluster *state.Cluster,
-	stateNodes []*state.StateNode,
-	topology *Topology,
-	instanceTypes map[string][]*cloudprovider.InstanceType,
-	daemonSetPods []*corev1.Pod,
-	recorder events.Recorder,
-	clock clock.Clock,
-	volumeReqsByPod map[types.UID][]scheduling.Requirements,
-	allocator *dynamicresources.Allocator,
-	opts ...Options,
-) *Scheduler {
+// SchedulerBaseline holds immutable inputs shared by repeated scheduling attempts.
+type SchedulerBaseline struct {
+	inputs                   *NodePoolInputs
+	daemonSetPods            []*corev1.Pod
+	daemonOverheadGroups     map[*NodeClaimTemplate][]DaemonOverheadGroup
+	reservationCapacity      map[string]int
+	toleratePreferNoSchedule bool
+	ignoreDRARequests        bool
+	options                  options
+}
+
+func NewSchedulerBaseline(ctx context.Context, inputs *NodePoolInputs, daemonSetPods []*corev1.Pod, opts ...Options) *SchedulerBaseline {
 	resolved := option.Resolve(opts...)
-	minValuesPolicy := resolved.minValuesPolicy
-
-	// Seed the reservation manager, then credit back any slots the caller expects a disruption candidate to free on
-	// termination (terminate-first "would the pods fit once freed?" pass).
-	reservationManager := NewReservationManager(instanceTypes)
-	for reservationID, count := range resolved.creditReservationCapacity {
-		reservationManager.Credit(reservationID, count)
-	}
-
-	// if any of the nodePools add a taint with a prefer no schedule effect, we add a toleration for the taint
-	// during preference relaxation
+	daemonSetPods = cloneDaemonSetPods(daemonSetPods)
 	toleratePreferNoSchedule := false
-	for _, np := range nodePools {
+	for _, np := range inputs.nodePools {
 		for _, taint := range np.Spec.Template.Spec.Taints {
 			if taint.Effect == corev1.TaintEffectPreferNoSchedule {
 				toleratePreferNoSchedule = true
 			}
 		}
 	}
-	// Pre-filter instance types eligible for NodePools to reduce work done during scheduling loops for pods
-	// if no templates remain, we still want to build the scheduler so that Karpenter can ack pods which can schedule to existing and in-flight capacity
-	templates := lo.FilterMap(nodePools, func(np *v1.NodePool, _ int) (*NodeClaimTemplate, bool) {
-		var err error
-		nct := NewNodeClaimTemplate(np)
-		nct.InstanceTypeOptions, _, err = filterInstanceTypesByRequirements(instanceTypes[np.Name], nct.Requirements, &corev1.Pod{}, corev1.ResourceList{}, []DaemonOverheadGroup{{InstanceTypes: instanceTypes[np.Name], HostPortUsage: scheduling.NewHostPortUsage()}}, corev1.ResourceList{}, minValuesPolicy == karpopts.MinValuesPolicyBestEffort)
-		if len(nct.InstanceTypeOptions) == 0 {
-			if instanceTypeFilterErr, ok := lo.ErrorsAs[InstanceTypeFilterError](err); ok && instanceTypeFilterErr.minValuesIncompatibleErr != nil {
-				recorder.Publish(NoCompatibleInstanceTypes(np, true))
-				log.FromContext(ctx).WithValues("NodePool", klog.KObj(np)).Info("skipping, nodepool requirements filtered out all instance types", "minValuesIncompatibleErr", instanceTypeFilterErr.minValuesIncompatibleErr)
-			} else {
-				recorder.Publish(NoCompatibleInstanceTypes(np, false))
-				log.FromContext(ctx).WithValues("NodePool", klog.KObj(np)).Info("skipping, nodepool requirements filtered out all instance types")
-			}
-			return nil, false
-		}
-		return nct, true
-	})
-	s := &Scheduler{
-		uuid:                 uuid.NewUUID(),
-		kubeClient:           kubeClient,
-		nodeClaimTemplates:   templates,
-		topology:             topology,
-		cluster:              cluster,
-		daemonOverheadGroups: buildDaemonOverheadGroups(ctx, templates, daemonSetPods),
-		cachedPodData:        map[types.UID]*PodData{}, // cache pod data to avoid having to continually recompute it
-		volumeReqsByPod:      volumeReqsByPod,          // Volume requirements per pod
-		recorder:             recorder,
-		preferences:          &Preferences{ToleratePreferNoSchedule: toleratePreferNoSchedule},
-		remainingResources: lo.SliceToMap(nodePools, func(np *v1.NodePool) (string, corev1.ResourceList) {
-			return np.Name, corev1.ResourceList(np.Spec.Limits)
-		}),
-		clock:                     clock,
-		reservationManager:        reservationManager,
-		reservedOfferingMode:      resolved.reservedOfferingMode,
-		creditReservationCapacity: resolved.creditReservationCapacity,
-		preferencePolicy:          resolved.preferencePolicy,
-		minValuesPolicy:           minValuesPolicy,
-		numConcurrentReconciles:   lo.Ternary(resolved.numConcurrentReconciles > 0, resolved.numConcurrentReconciles, 1),
-		allocator:                 allocator,
-		instanceTypes:             instanceTypes,
-		cachedResourceClaims:      map[types.NamespacedName]*resourcev1.ResourceClaim{},
+	daemonOverheadGroups := buildDaemonOverheadGroups(ctx, inputs.nodeClaimTemplates, daemonSetPods)
+	reservationCapacity := reservationCapacityForInstanceTypes(inputs.instanceTypes)
+	return &SchedulerBaseline{
+		inputs:                   inputs,
+		daemonSetPods:            daemonSetPods,
+		daemonOverheadGroups:     daemonOverheadGroups,
+		reservationCapacity:      reservationCapacity,
+		toleratePreferNoSchedule: toleratePreferNoSchedule,
+		ignoreDRARequests:        karpopts.FromContext(ctx).IgnoreDRARequests,
+		options:                  *resolved,
 	}
+}
 
-	npByName := lo.SliceToMap(nodePools, func(np *v1.NodePool) (string, *v1.NodePool) {
+func NewScheduler(
+	ctx context.Context,
+	kubeClient client.Client,
+	inputs *NodePoolInputs,
+	cluster *state.Cluster,
+	stateNodes []*state.StateNode,
+	topology *Topology,
+	daemonSetPods []*corev1.Pod,
+	recorder events.Recorder,
+	clock clock.Clock,
+	volumeSource VolumeSource,
+	allocator *dynamicresources.Allocator,
+	opts ...Options,
+) *Scheduler {
+	if volumeSource == nil {
+		volumeSource = NewLiveVolumeSource(kubeClient, nil)
+	}
+	baseline := NewSchedulerBaseline(ctx, inputs, daemonSetPods, opts...)
+	return newSchedulerFromBaseline(ctx, kubeClient, baseline, cluster, stateNodes, topology, recorder, clock, volumeSource, allocator)
+}
+
+func NewSchedulerFromBaseline(
+	ctx context.Context,
+	kubeClient client.Client,
+	baseline *SchedulerBaseline,
+	cluster *state.Cluster,
+	stateNodes []*state.StateNode,
+	topology *Topology,
+	recorder events.Recorder,
+	clock clock.Clock,
+	volumeSource VolumeSource,
+	allocators ...*dynamicresources.Allocator,
+) (*Scheduler, error) {
+	if volumeSource == nil {
+		return nil, errors.New("volume source must be provided")
+	}
+	if baseline.ignoreDRARequests != karpopts.FromContext(ctx).IgnoreDRARequests {
+		return nil, fmt.Errorf("scheduler baseline was prepared with IgnoreDRARequests=%t but attempt context has IgnoreDRARequests=%t", baseline.ignoreDRARequests, karpopts.FromContext(ctx).IgnoreDRARequests)
+	}
+	var allocator *dynamicresources.Allocator
+	if len(allocators) > 0 {
+		allocator = allocators[0]
+	}
+	return newSchedulerFromBaseline(ctx, kubeClient, baseline, cluster, stateNodes, topology, recorder, clock, volumeSource, allocator), nil
+}
+
+func newSchedulerFromBaseline(
+	ctx context.Context,
+	kubeClient client.Client,
+	baseline *SchedulerBaseline,
+	cluster *state.Cluster,
+	stateNodes []*state.StateNode,
+	topology *Topology,
+	recorder events.Recorder,
+	clock clock.Clock,
+	volumeSource VolumeSource,
+	allocator *dynamicresources.Allocator,
+) *Scheduler {
+	inputs := baseline.inputs
+	s := newSchedulerWithBaseline(kubeClient, baseline, cluster, topology, recorder, clock, volumeSource, nodePoolRemainingResources(inputs))
+	s.allocator = allocator
+	s.instanceTypes = inputs.instanceTypes
+	s.cachedResourceClaims = map[types.NamespacedName]*resourcev1.ResourceClaim{}
+
+	npByName := lo.SliceToMap(inputs.nodePools, func(np *v1.NodePool) (string, *v1.NodePool) {
 		return np.Name, np
 	})
-
 	nodeToNodePool := lo.SliceToMap(stateNodes, func(n *state.StateNode) (string, *v1.NodePool) {
 		return n.Name(), npByName[n.Labels()[v1.NodePoolLabelKey]]
 	})
-	// Build a set of node names that are marked for deletion so we can exempt their pods
-	// from the consolidateAfter destination check
-	deletingNodeNames := sets.New[string]()
-	for n := range cluster.Nodes() {
-		if n.MarkedForDeletion() {
-			deletingNodeNames.Insert(n.Name())
+	s.deletingNodeNames = sets.New[string]()
+	if cluster != nil {
+		for n := range cluster.Nodes() {
+			if n.MarkedForDeletion() {
+				s.deletingNodeNames.Insert(n.Name())
+			}
 		}
 	}
-	s.deletingNodeNames = deletingNodeNames
-	s.calculateExistingNodeClaims(ctx, stateNodes, daemonSetPods, nodeToNodePool, resolved.enforceConsolidateAfter)
+	phaseCtx, stop := MeasureNewSchedulerPhase(ctx, PhaseCalculateExistingNodeClaims)
+	s.calculateExistingNodeClaims(phaseCtx, stateNodes, baseline.daemonSetPods, nodeToNodePool, baseline.options.enforceConsolidateAfter)
+	stop()
 	return s
+}
+
+func newSchedulerWithBaseline(
+	kubeClient client.Client,
+	baseline *SchedulerBaseline,
+	cluster *state.Cluster,
+	topology *Topology,
+	recorder events.Recorder,
+	clock clock.Clock,
+	volumeSource VolumeSource,
+	remainingResources map[string]corev1.ResourceList,
+) *Scheduler {
+	inputs := baseline.inputs
+	// Seed the reservation manager, then credit back any slots the caller expects a disruption candidate to free on
+	// termination (terminate-first "would the pods fit once freed?" pass).
+	reservationManager := newReservationManager(baseline.reservationCapacity)
+	for reservationID, count := range baseline.options.creditReservationCapacity {
+		reservationManager.Credit(reservationID, count)
+	}
+	return &Scheduler{
+		uuid:                      uuid.NewUUID(),
+		kubeClient:                kubeClient,
+		nodeClaimTemplates:        inputs.nodeClaimTemplates,
+		topology:                  topology,
+		cluster:                   cluster,
+		daemonOverheadGroups:      cloneDaemonOverheadGroups(baseline.daemonOverheadGroups),
+		cachedPodData:             map[types.UID]*PodData{},
+		volumeSource:              volumeSource,
+		recorder:                  recorder,
+		preferences:               &Preferences{ToleratePreferNoSchedule: baseline.toleratePreferNoSchedule},
+		remainingResources:        remainingResources,
+		clock:                     clock,
+		reservationManager:        reservationManager,
+		reservedOfferingMode:      baseline.options.reservedOfferingMode,
+		creditReservationCapacity: baseline.options.creditReservationCapacity,
+		preferencePolicy:          baseline.options.preferencePolicy,
+		minValuesPolicy:           baseline.options.minValuesPolicy,
+		numConcurrentReconciles:   lo.Ternary(baseline.options.numConcurrentReconciles > 0, baseline.options.numConcurrentReconciles, 1),
+	}
+}
+
+func cloneDaemonSetPods(pods []*corev1.Pod) []*corev1.Pod {
+	return lo.Map(pods, func(p *corev1.Pod, _ int) *corev1.Pod {
+		if p == nil {
+			return nil
+		}
+		return p.DeepCopy()
+	})
+}
+
+func cloneDaemonOverheadGroups(groups map[*NodeClaimTemplate][]DaemonOverheadGroup) map[*NodeClaimTemplate][]DaemonOverheadGroup {
+	result := make(map[*NodeClaimTemplate][]DaemonOverheadGroup, len(groups))
+	for template, sourceGroups := range groups {
+		cloned := make([]DaemonOverheadGroup, len(sourceGroups))
+		for i, group := range sourceGroups {
+			cloned[i] = DaemonOverheadGroup{
+				InstanceTypes:  append([]*cloudprovider.InstanceType(nil), group.InstanceTypes...),
+				DaemonOverhead: group.DaemonOverhead.DeepCopy(),
+				HostPortUsage:  group.HostPortUsage.DeepCopy(),
+			}
+		}
+		result[template] = cloned
+	}
+	return result
 }
 
 type PodData struct {
@@ -254,18 +339,18 @@ type PodData struct {
 
 type Scheduler struct {
 	uuid                 types.UID // Unique UUID attached to this scheduling loop
+	kubeClient           client.Client
 	newNodeClaims        []*NodeClaim
 	existingNodes        []*ExistingNode
 	nodeClaimTemplates   []*NodeClaimTemplate
 	remainingResources   map[string]corev1.ResourceList // (NodePool name) -> remaining resources for that NodePool
 	daemonOverheadGroups map[*NodeClaimTemplate][]DaemonOverheadGroup
-	cachedPodData        map[types.UID]*PodData                  // (Pod Namespace/Name) -> pre-computed data for pods to avoid re-computation and memory usage
-	volumeReqsByPod      map[types.UID][]scheduling.Requirements // Volume topology requirement alternatives per pod
+	cachedPodData        map[types.UID]*PodData // (Pod Namespace/Name) -> pre-computed data for pods to avoid re-computation and memory usage
+	volumeSource         VolumeSource
 	preferences          *Preferences
 	topology             *Topology
 	cluster              *state.Cluster
 	recorder             events.Recorder
-	kubeClient           client.Client
 	clock                clock.Clock
 	reservationManager   *ReservationManager
 	reservedOfferingMode ReservedOfferingMode
@@ -598,7 +683,7 @@ func (s *Scheduler) updateCachedPodData(ctx context.Context, p *corev1.Pod) {
 		Requirements:             requirements,
 		StrictRequirements:       strictRequirements,
 		HasResourceClaimRequests: pod.HasDRARequirements(p),
-		VolumeRequirements:       s.volumeReqsByPod[p.UID], // Volume requirements
+		VolumeRequirements:       s.volumeSource.Requirements(p), // Volume requirement alternatives
 	}
 	// Resolve the pod's ResourceClaims once, in the sequential path, so the parallel candidate evaluation can reuse them
 	// without per-candidate API lookups. A resolution failure is recorded and surfaced as a scheduling error in add().
@@ -620,7 +705,7 @@ func (s *Scheduler) add(ctx context.Context, pod *corev1.Pod) error {
 	}
 
 	// determine the volumes that will be mounted if the pod schedules
-	volumes, err := scheduling.GetVolumes(ctx, s.kubeClient, pod)
+	volumes, err := s.volumeSource.Volumes(ctx, pod)
 	if err != nil {
 		return err
 	}
@@ -821,7 +906,7 @@ func (s *Scheduler) addToNewNodeClaim(ctx context.Context, pod *corev1.Pod, volu
 func (s *Scheduler) calculateExistingNodeClaims(ctx context.Context, stateNodes []*state.StateNode, daemonSetPods []*corev1.Pod, nodePoolMap map[string]*v1.NodePool, enforceConsolidateAfter bool) {
 	// create our existing nodes
 	for _, node := range stateNodes {
-		taints := node.Taints()
+		taints := standby.WithoutStandbyTaint(node.Taints())
 		daemons := s.getCompatibleDaemonPods(ctx, node, taints, daemonSetPods)
 		isUnderConsolidateAfter := enforceConsolidateAfter && disruption.IsUnderConsolidateAfter(nodePoolMap[node.Name()], node.NodeClaim, s.clock)
 		s.existingNodes = append(s.existingNodes, NewExistingNode(node, s.topology, taints, resources.RequestsForPods(daemons...), s.instanceTypeForNode(node), isUnderConsolidateAfter))
@@ -832,32 +917,7 @@ func (s *Scheduler) calculateExistingNodeClaims(ctx context.Context, stateNodes 
 
 // getCompatibleDaemonPods filters daemon pods that can schedule to the given node
 func (s *Scheduler) getCompatibleDaemonPods(ctx context.Context, node *state.StateNode, taints []corev1.Taint, daemonSetPods []*corev1.Pod) []*corev1.Pod {
-	var daemons []*corev1.Pod
-	for _, p := range daemonSetPods {
-		if s.shouldSkipDaemonPod(ctx, p) {
-			continue
-		}
-		if s.isDaemonPodCompatibleWithNode(p, taints, node.Labels()) {
-			daemons = append(daemons, p)
-		}
-	}
-	return daemons
-}
-
-// shouldSkipDaemonPod checks if a daemon pod should be skipped due to DRA requirements
-func (s *Scheduler) shouldSkipDaemonPod(ctx context.Context, p *corev1.Pod) bool {
-	return pod.HasDRARequirements(p) && karpopts.FromContext(ctx).IgnoreDRARequests
-}
-
-// isDaemonPodCompatibleWithNode checks if a daemon pod is compatible with the node
-func (s *Scheduler) isDaemonPodCompatibleWithNode(p *corev1.Pod, taints []corev1.Taint, nodeLabels map[string]string) bool {
-	if err := scheduling.Taints(taints).ToleratesPod(p); err != nil {
-		return false
-	}
-	if err := scheduling.NewLabelRequirements(nodeLabels).Compatible(scheduling.NewStrictPodRequirements(p)); err != nil {
-		return false
-	}
-	return true
+	return getCompatibleDaemonPods(ctx, node, taints, daemonSetPods)
 }
 
 // updateRemainingResources updates the remaining resources for the node's nodepool
@@ -876,13 +936,7 @@ func (s *Scheduler) sortExistingNodes() {
 	// This is done specifically for consolidation where we want to make sure we schedule to initialized nodes
 	// before we attempt to schedule uninitialized ones
 	sort.SliceStable(s.existingNodes, func(i, j int) bool {
-		if s.existingNodes[i].Initialized() && !s.existingNodes[j].Initialized() {
-			return true
-		}
-		if !s.existingNodes[i].Initialized() && s.existingNodes[j].Initialized() {
-			return false
-		}
-		return s.existingNodes[i].Name() < s.existingNodes[j].Name()
+		return existingNodeLess(s.existingNodes[i].StateNode, s.existingNodes[i].Price, s.existingNodes[j].StateNode, s.existingNodes[j].Price)
 	})
 }
 
@@ -959,6 +1013,28 @@ func volumeZoneReq(volumeReqs []scheduling.Requirements) *scheduling.Requirement
 		}
 	}
 	return merged
+
+}
+
+// existingNodeLess puts initialized nodes first. After that, active nodes go before standby nodes, so pods reactivate a
+// standby node only when no active node fits them, and standby nodes go cheapest first, so pods reactivate the cheapest
+// standby node that fits.
+func existingNodeLess(lhs *state.StateNode, lhsPrice float64, rhs *state.StateNode, rhsPrice float64) bool {
+	if lhs.Initialized() && !rhs.Initialized() {
+		return true
+	}
+	if !lhs.Initialized() && rhs.Initialized() {
+		return false
+	}
+	lhsStandby, rhsStandby := standby.HasStandbyTaint(lhs.Node), standby.HasStandbyTaint(rhs.Node)
+	if lhsStandby != rhsStandby {
+		return rhsStandby
+	}
+	if lhsStandby && lhsPrice != rhsPrice {
+		return lhsPrice < rhsPrice
+	}
+	return lhs.Name() < rhs.Name()
+
 }
 
 // parallelizeUntil is an implementation of workqueue.ParallelizeUntil that modifies the
@@ -1006,7 +1082,7 @@ func buildDaemonOverheadGroups(ctx context.Context, nodeClaimTemplates []*NodeCl
 				if pod.HasDRARequirements(p) && karpopts.FromContext(ctx).IgnoreDRARequests {
 					return false
 				}
-				return isDaemonPodCompatible(nct, it, p)
+				return isDaemonPodCompatible(nct, it, p.DeepCopy())
 			})
 			key := podSetKey(compatible)
 			if g, ok := groups[key]; ok {

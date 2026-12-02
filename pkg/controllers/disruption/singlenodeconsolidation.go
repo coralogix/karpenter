@@ -30,13 +30,21 @@ import (
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 )
 
-var SingleNodeConsolidationTimeoutDuration = 3 * time.Minute
+var SingleNodeConsolidationTimeoutDuration = time.Minute
 
 // SingleNodeConsolidation evaluates one node at a time for consolidation.
 type SingleNodeConsolidation struct {
 	consolidation
 	PreviouslyUnseenNodePools sets.Set[string]
 	validator                 Validator
+}
+
+// ShouldDisrupt is a predicate used to filter candidates
+func (s *SingleNodeConsolidation) ShouldDisrupt(ctx context.Context, cn *Candidate) bool {
+	if NodePoolUsesScoreBasedConsolidation(cn.NodePool) {
+		return false
+	}
+	return s.consolidation.ShouldDisrupt(ctx, cn)
 }
 
 func NewSingleNodeConsolidation(c consolidation, opts ...option.Function[MethodOptions]) *SingleNodeConsolidation {
@@ -59,8 +67,14 @@ func (s *SingleNodeConsolidation) ComputeCommands(ctx context.Context, disruptio
 	// Set a timeout
 	timeout := s.clock.Now().Add(SingleNodeConsolidationTimeoutDuration)
 	constrainedByBudgets := false
+	constrainedByDisruptionPacing := false
 
 	unseenNodePools := sets.New(lo.Map(candidates, func(c *Candidate, _ int) string { return c.NodePool.Name })...)
+
+	simulator, err := NewConsolidationSchedulingSimulator(ctx, s.kubeClient, s.cluster, s.provisioner, s.clock, s.recorder, candidates...)
+	if err != nil {
+		return []Command{}, err
+	}
 
 	for i, candidate := range candidates {
 		if s.clock.Now().After(timeout) {
@@ -81,6 +95,14 @@ func (s *SingleNodeConsolidation) ComputeCommands(ctx context.Context, disruptio
 			constrainedByBudgets = true
 			continue
 		}
+		// Empty nodes are handled by the empty disruption method so their budgets remain correct.
+		if len(candidate.reschedulablePods) == 0 {
+			continue
+		}
+		if !s.disruptionPacing.CandidateAllowed(candidate.NodePool, 0) {
+			constrainedByDisruptionPacing = true
+			continue
+		}
 		// Skip candidates whose best-case score (delete ratio) cannot pass the
 		// threshold. A DELETE is the upper bound; if it fails, no REPLACE will pass.
 		if !s.evaluator.CanPassThreshold(candidate) {
@@ -88,7 +110,7 @@ func (s *SingleNodeConsolidation) ComputeCommands(ctx context.Context, disruptio
 		}
 
 		// compute a possible consolidation option
-		cmd, err := s.computeConsolidation(ctx, candidate)
+		cmd, err := s.computeConsolidation(ctx, simulator, candidate)
 		if err != nil {
 			log.FromContext(ctx).Error(err, "failed computing consolidation")
 			continue
@@ -111,7 +133,7 @@ func (s *SingleNodeConsolidation) ComputeCommands(ctx context.Context, disruptio
 		return []Command{cmd}, nil
 	}
 
-	if !constrainedByBudgets {
+	if !constrainedByBudgets && !constrainedByDisruptionPacing {
 		// if there are no candidates because of a budget, don't mark
 		// as consolidated, as it's possible it should be consolidatable
 		// the next time we try to disrupt.

@@ -1,4 +1,6 @@
 # This is the format of an AWS ECR Public Repo as an example.
+export GOTOOLCHAIN ?= go1.26.10
+export GOLANGCI_LINT_CACHE ?= $(shell git rev-parse --show-toplevel)/.cache/golangci-lint
 export KWOK_REPO ?= ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_DEFAULT_REGION}.amazonaws.com
 export KARPENTER_NAMESPACE=kube-system
 export KIND_CLUSTER_NAME ?= test-cluster
@@ -15,7 +17,10 @@ HELM_OPTS ?= --set logLevel=debug \
 help: ## Display help
 	@awk 'BEGIN {FS = ":.*##"; printf "Usage:\n  make \033[36m<target>\033[0m\n"} /^[a-zA-Z_0-9-]+:.*?##/ { printf "  \033[36m%-15s\033[0m %s\n", $$1, $$2 } /^##@/ { printf "\n\033[1m%s\033[0m\n", substr($$0, 5) } ' $(MAKEFILE_LIST)
 
-presubmit: verify test licenses vulncheck ## Run all steps required for code to be checked in
+# vulncheck is intentionally not part of presubmit in the Coralogix fork: we run vulnerability
+# scans at a different level and merge vulnerability patches from upstream.
+presubmit: verify test licenses ## Run all steps required for code to be checked in
+#presubmit: verify test licenses vulncheck
 
 install-kwok: ## Install kwok provider
 	./hack/install-kwok.sh
@@ -177,6 +182,7 @@ verify: ## Verify code. Includes codegen, docgen, dependencies, linting, formatt
 	@perl -i -pe 's/sets.Set/sets.Set[string]/g' pkg/scheduling/zz_generated.deepcopy.go
 	go tool -modfile=go.tools.mod nwa config -c add
 	go vet ./...
+	cd cluster-fixture-scraper && go mod tidy -diff && go test ./...
 	go tool -modfile=go.tools.mod golangci-lint-kube-api-linter run
 	cd kwok/charts && go tool -modfile=../../go.tools.mod helm-docs
 	@git diff --quiet ||\

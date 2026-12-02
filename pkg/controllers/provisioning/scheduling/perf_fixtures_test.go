@@ -65,8 +65,7 @@ type ScenarioFixture struct {
 	ctx           context.Context
 	client        client.Client
 	cluster       *state.Cluster
-	nodePools     []*v1.NodePool
-	itsByNP       map[string][]*cloudprovider.InstanceType
+	inputs        *scheduling.NodePoolInputs
 	topology      *scheduling.Topology
 	stateNodes    []*state.StateNode
 	daemonSetPods []*corev1.Pod
@@ -184,7 +183,9 @@ func buildScenario(tb testing.TB, s Scenario) *ScenarioFixture {
 	for _, np := range nodePools {
 		itsByNP[np.Name] = instanceTypes
 	}
-	topology, err := scheduling.NewTopology(ctx, c, cl, nil, nodePools, itsByNP, makeDiversePods(s.Nodes*s.PodsPerNode))
+	recorder := events.NewRecorder(&record.FakeRecorder{})
+	inputs := scheduling.NewNodePoolInputs(ctx, recorder, nodePools, itsByNP)
+	topology, err := scheduling.NewTopology(ctx, c, cl, nil, inputs, makeDiversePods(s.Nodes*s.PodsPerNode))
 	if err != nil {
 		tb.Fatalf("creating topology: %s", err)
 	}
@@ -192,9 +193,9 @@ func buildScenario(tb testing.TB, s Scenario) *ScenarioFixture {
 	daemonSetPods := benchDaemonSetPods(s.DaemonSets)
 
 	f := &ScenarioFixture{
-		ctx: ctx, client: c, cluster: cl, nodePools: nodePools, itsByNP: itsByNP,
+		ctx: ctx, client: c, cluster: cl, inputs: inputs,
 		topology: topology, stateNodes: stateNodes, daemonSetPods: daemonSetPods,
-		recorder: events.NewRecorder(&record.FakeRecorder{}), clk: clk,
+		recorder: recorder, clk: clk,
 	}
 	scenarioCache[s] = f
 	return f
@@ -205,15 +206,14 @@ func newSchedulerFromScenario(f *ScenarioFixture) *scheduling.Scheduler {
 	return scheduling.NewScheduler(
 		f.ctx,
 		f.client,
-		f.nodePools,
+		f.inputs,
 		f.cluster,
 		f.stateNodes,
 		f.topology,
-		f.itsByNP,
 		f.daemonSetPods,
 		f.recorder,
 		f.clk,
-		nil, // volumeReqsByPod
+		scheduling.NewLiveVolumeSource(f.client, nil),
 		nil, // allocator
 		scheduling.NumConcurrentReconciles(5),
 	)

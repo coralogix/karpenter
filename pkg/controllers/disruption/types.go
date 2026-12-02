@@ -244,6 +244,10 @@ type Command struct {
 
 	Succeeded bool
 
+	evacuationProgressByProviderID map[string]evacuationProgress
+	lastEvacuationErr              error
+	scoreSavings                   *float64
+
 	CreationTimestamp time.Time
 	ID                uuid.UUID
 
@@ -272,6 +276,7 @@ var (
 	NoOpDecision    Decision = "no-op"
 	ReplaceDecision Decision = "replace"
 	DeleteDecision  Decision = "delete"
+	StandbyDecision Decision = "standby"
 	// TerminateFirstDecision is a delete-only decision distinguished from DeleteDecision for terminate-first (RFC #3203).
 	TerminateFirstDecision Decision = "terminate-first"
 	RebootDecision         Decision = "reboot"
@@ -294,6 +299,9 @@ const (
 )
 
 func (c Command) Decision() Decision {
+	if c.Method != nil && c.ConsolidationType() == StandbyMarkingConsolidationType {
+		return StandbyDecision
+	}
 	switch {
 	case len(c.Candidates) > 0 && c.Reboot:
 		return RebootDecision
@@ -374,9 +382,9 @@ func (c Command) String() string {
 		if len(c.Replacements) == 1 {
 			plural = "replacement"
 		}
-		return fmt.Sprintf("%s/%s: %s: nodepools=[%s]: [%s] -> [%d %s] (savings: $%.2f)", c.Reason(), c.ID, c.Decision(), nodePools, sources, len(c.Replacements), plural, c.EstimatedSavings())
+		return fmt.Sprintf("%s/%s: %s: nodepools=[%s]: [%s] -> [%d %s]%s", c.Reason(), c.ID, c.Decision(), nodePools, sources, len(c.Replacements), plural, c.savingsSuffix())
 	}
-	return fmt.Sprintf("%s/%s: %s: nodepools=[%s]: [%s] (savings: $%.2f)", c.Reason(), c.ID, c.Decision(), nodePools, sources, c.EstimatedSavings())
+	return fmt.Sprintf("%s/%s: %s: nodepools=[%s]: [%s]%s", c.Reason(), c.ID, c.Decision(), nodePools, sources, c.savingsSuffix())
 }
 
 // StringForNode returns a string representation of the command from the perspective of a single source candidate node.
@@ -409,11 +417,14 @@ func (c Command) EstimatedSavings() float64 {
 	if c.Reboot {
 		return 0
 	}
-	sourcePrice := c.SourceCost()
+	return c.SourceCost() - c.ReplacementCost()
+}
 
-	// For delete consolidation, all source cost is savings
+// ReplacementCost returns the estimated cost of the replacement NodeClaims, using the cheapest launchable offering of each.
+func (c Command) ReplacementCost() float64 {
+	// For delete consolidation, there are no replacements to pay for
 	if len(c.Replacements) == 0 {
-		return sourcePrice
+		return 0
 	}
 
 	// For replace consolidation, sum destination costs from all replacement NodeClaims.
@@ -429,20 +440,20 @@ func (c Command) EstimatedSavings() float64 {
 		}
 	}
 
-	return sourcePrice - destPrice
+	return destPrice
 }
 
 // EmitCandidateEvents emits ConsolidationCandidate events for all candidates in this command
 func (c Command) EmitCandidateEvents(recorder events.Recorder) {
 	for _, candidate := range c.Candidates {
-		recorder.Publish(disruptionevents.ConsolidationCandidate(candidate.Node, candidate.NodeClaim, c.StringForNode(candidate), c.EstimatedSavings())...)
+		recorder.Publish(disruptionevents.ConsolidationCandidate(candidate.Node, candidate.NodeClaim, c.StringForNode(candidate), c.reportedSavings())...)
 	}
 }
 
 // EmitRejectedEvents emits ConsolidationRejected events for all candidates in this command
 func (c Command) EmitRejectedEvents(recorder events.Recorder, reason string) {
 	for _, candidate := range c.Candidates {
-		recorder.Publish(disruptionevents.ConsolidationRejected(candidate.Node, candidate.NodeClaim, c.StringForNode(candidate), reason, c.EstimatedSavings())...)
+		recorder.Publish(disruptionevents.ConsolidationRejected(candidate.Node, candidate.NodeClaim, c.StringForNode(candidate), reason, c.reportedSavings())...)
 	}
 }
 

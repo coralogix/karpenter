@@ -30,6 +30,11 @@ const (
 	ConsolidationTypeLabel       = "consolidation_type"
 	CandidatesIneligible         = "candidates_ineligible"
 	policyLabel                  = "policy"
+	simulateSchedulingPhaseLabel = "phase"
+	phaseDeepCopyNodes           = "deep_copy_nodes"
+	phaseGetPendingPods          = "get_pending_pods"
+	phaseNewScheduler            = "new_scheduler"
+	phaseSolve                   = "solve"
 	terminateFirstReasonLabel    = "terminate_first_reason"
 )
 
@@ -50,9 +55,14 @@ var (
 
 var (
 	ConsolidationType = opmetrics.Label{
-		Name:   ConsolidationTypeLabel,
-		Help:   "The consolidation algorithm that produced the decision.",
-		Values: []opmetrics.Value{MultiNodeConsolidationType, SingleNodeConsolidationType, EmptyConsolidationType},
+		Name: ConsolidationTypeLabel,
+		Help: "The consolidation algorithm that produced the decision.",
+		Values: []opmetrics.Value{
+			MultiNodeConsolidationType, SingleNodeConsolidationType, EmptyConsolidationType,
+			{Name: ScoreBasedConsolidationType, Help: "Score-based consolidation of opted-in NodePools."},
+			{Name: StandbyMarkingConsolidationType, Help: "Marking empty nodes as standby."},
+			{Name: ReclamationConsolidationType, Help: "Reclaiming standby nodes."},
+		},
 	}
 	// DecisionDim is the `decision` dimension for the voluntary-disruption decision
 	// counters, whose value is the command's action.
@@ -79,6 +89,10 @@ var (
 			{
 				Name: string(RebootDecision),
 				Help: "The candidate(s) were rebooted in place.",
+			},
+			{
+				Name: string(StandbyDecision),
+				Help: "The candidate(s) were marked as standby.",
 			},
 		},
 	}
@@ -121,10 +135,10 @@ var (
 
 func init() {
 	// Initialize the consolidation_type series that can time out to 0. Only the
-	// multi- and single-node algorithms run a bounded search that can hit a timeout;
+	// multi-node, single-node and score-based algorithms run a bounded search that can hit a timeout;
 	// empty-node consolidation does not, so it is not pre-initialized here.
-	for _, ct := range []opmetrics.Value{MultiNodeConsolidationType, SingleNodeConsolidationType} {
-		ConsolidationTimeoutsTotal.Add(0, map[string]string{ConsolidationTypeLabel: ct.Name})
+	for _, ct := range []string{MultiNodeConsolidationType.Name, SingleNodeConsolidationType.Name, ScoreBasedConsolidationType} {
+		ConsolidationTimeoutsTotal.Add(0, map[string]string{ConsolidationTypeLabel: ct})
 	}
 }
 
@@ -140,6 +154,42 @@ var (
 		},
 		[]opmetrics.Label{metrics.DisruptionReason, ConsolidationType},
 		opmetrics.Beta,
+	)
+	SimulateSchedulingPhaseDurationSeconds = opmetrics.NewPrometheusHistogram(
+		crmetrics.Registry,
+		prometheus.HistogramOpts{
+			Namespace: metrics.Namespace,
+			Subsystem: voluntaryDisruptionSubsystem,
+			Name:      "simulate_scheduling_phase_duration_seconds",
+			Help:      "Duration of phases within SimulateScheduling in seconds. Labeled by phase.",
+			Buckets:   metrics.DurationBuckets(),
+		},
+		[]opmetrics.Label{{Name: simulateSchedulingPhaseLabel, Help: "The SimulateScheduling phase being measured, e.g. `solve`."}},
+		opmetrics.Alpha,
+	)
+	SimulateSchedulingDurationSeconds = opmetrics.NewPrometheusHistogram(
+		crmetrics.Registry,
+		prometheus.HistogramOpts{
+			Namespace: metrics.Namespace,
+			Subsystem: voluntaryDisruptionSubsystem,
+			Name:      "simulate_scheduling_duration_seconds",
+			Help:      "Duration of SimulateScheduling in seconds.",
+			Buckets:   metrics.DurationBuckets(),
+		},
+		[]opmetrics.Label{},
+		opmetrics.Alpha,
+	)
+	SimulateSchedulingPreparationDurationSeconds = opmetrics.NewPrometheusHistogram(
+		crmetrics.Registry,
+		prometheus.HistogramOpts{
+			Namespace: metrics.Namespace,
+			Subsystem: voluntaryDisruptionSubsystem,
+			Name:      "simulate_scheduling_preparation_duration_seconds",
+			Help:      "Duration of preparing the inputs shared by disruption scheduling simulations.",
+			Buckets:   metrics.DurationBuckets(),
+		},
+		[]opmetrics.Label{},
+		opmetrics.Alpha,
 	)
 	DecisionsPerformedTotal = opmetrics.NewPrometheusCounter(
 		crmetrics.Registry,

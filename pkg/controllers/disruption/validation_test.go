@@ -107,16 +107,22 @@ func (n NopValidator) Validate(_ context.Context, command disruption.Command, _ 
 	return command, nil
 }
 
-func NewMethodsWithNopValidator() []disruption.Method {
-	c := disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)
+func NewMethodsWithNopValidator(paces ...*disruption.DisruptionPacing) []disruption.Method {
+	var pace *disruption.DisruptionPacing
+	if len(paces) > 0 {
+		pace = paces[0]
+	}
+	c := disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue, pace)
 	emptiness := disruption.NewEmptiness(c, disruption.WithValidator(NopValidator{}))
 	multiNodeConsolidation := disruption.NewMultiNodeConsolidation(c, disruption.WithValidator(NopValidator{}))
 	singleNodeConsolidation := disruption.NewSingleNodeConsolidation(c, disruption.WithValidator(NopValidator{}))
+	scoreBasedConsolidation := disruption.NewScoreBasedConsolidation(c)
 	return []disruption.Method{
-		disruption.NewStaticDrift(cluster, prov, cloudProvider, recorder),
-		disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock),
 		emptiness,
+		disruption.NewStaticDrift(cluster, prov, cloudProvider, recorder, pace),
+		disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, pace),
 		multiNodeConsolidation,
+		scoreBasedConsolidation,
 		singleNodeConsolidation,
 	}
 }

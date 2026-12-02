@@ -62,6 +62,14 @@ const (
 	RebootTerminationGracePeriodAnnotationKey  = apis.Group + "/reboot-termination-grace-period"
 	DRADriversAnnotationKey                    = apis.Group + "/requested-dra-drivers"
 	DisruptionCostAnnotationKey                = apis.Group + "/disruption-cost"
+	DisruptionPacingGroupAnnotationKey         = "karpenter.coralogix.net/disruption-pacing-group"
+	DisruptionPacingPerMinuteAnnotationKey     = "karpenter.coralogix.net/disruption-pacing-per-minute"
+	DisruptionPacingPerBatchAnnotationKey      = "karpenter.coralogix.net/disruption-pacing-per-batch"
+	UtilizationWeightAnnotationKey             = "karpenter.coralogix.net/utilization-weight"
+	ScoreBasedConsolidationAnnotationKey       = "karpenter.coralogix.net/score-based-consolidation"
+	EvacuationTimeoutAnnotationKey             = "karpenter.coralogix.net/evacuation-timeout"
+	ReclamationDelayAnnotationKey              = "karpenter.coralogix.net/reclamation-delay"
+	StandbyNodeAnnotationKey                   = "karpenter.coralogix.net/standby"
 )
 
 var (

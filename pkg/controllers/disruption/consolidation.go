@@ -57,6 +57,7 @@ type consolidation struct {
 	provisioner            *provisioning.Provisioner
 	cloudProvider          cloudprovider.CloudProvider
 	recorder               events.Recorder
+	disruptionPacing       *DisruptionPacing
 	lastConsolidationState time.Time
 	// evaluator is initialized non-nil at construction. SetNodePoolTotals
 	// replaces it with a balancedEvaluator carrying the new totals.
@@ -73,16 +74,21 @@ func (c *consolidation) SetNodePoolTotals(totals map[string]NodePoolTotals) {
 }
 
 func MakeConsolidation(clock clock.Clock, cluster *state.Cluster, kubeClient client.Client, provisioner *provisioning.Provisioner,
-	cloudProvider cloudprovider.CloudProvider, recorder events.Recorder, queue *Queue) consolidation {
+	cloudProvider cloudprovider.CloudProvider, recorder events.Recorder, queue *Queue, paces ...*DisruptionPacing) consolidation {
+	var disruptionPacing *DisruptionPacing
+	if len(paces) > 0 {
+		disruptionPacing = paces[0]
+	}
 	return consolidation{
-		queue:         queue,
-		clock:         clock,
-		cluster:       cluster,
-		kubeClient:    kubeClient,
-		provisioner:   provisioner,
-		cloudProvider: cloudProvider,
-		recorder:      recorder,
-		evaluator:     noopEvaluator{},
+		queue:            queue,
+		clock:            clock,
+		cluster:          cluster,
+		kubeClient:       kubeClient,
+		provisioner:      provisioner,
+		cloudProvider:    cloudProvider,
+		recorder:         recorder,
+		disruptionPacing: disruptionPacing,
+		evaluator:        noopEvaluator{},
 	}
 }
 
@@ -156,10 +162,10 @@ func (c *consolidation) sortCandidates(_ context.Context, candidates []*Candidat
 // computeConsolidation computes a consolidation action to take
 //
 // nolint:gocyclo
-func (c *consolidation) computeConsolidation(ctx context.Context, candidates ...*Candidate) (Command, error) {
+func (c *consolidation) computeConsolidation(ctx context.Context, simulator *SchedulingSimulator, candidates ...*Candidate) (Command, error) {
 	var err error
 	// Run scheduling simulation to compute consolidation option
-	results, err := SimulateScheduling(ctx, c.kubeClient, c.cluster, c.provisioner, c.clock, c.recorder, []pscheduling.Options{pscheduling.IsConsolidationSimulation}, SimulationOptions{}, candidates...)
+	results, err := simulator.Simulate(ctx, candidates...)
 	if err != nil {
 		// if a candidate node is now deleting, just retry
 		if errors.Is(err, errCandidateDeleting) {
@@ -262,9 +268,6 @@ func (c *consolidation) computeSpotToSpotConsolidation(ctx context.Context, cand
 
 	// Spot consolidation is turned off.
 	if !options.FromContext(ctx).FeatureGates.SpotToSpotConsolidation {
-		if len(candidates) == 1 {
-			c.recorder.Publish(disruptionevents.Unconsolidatable(candidates[0].Node, candidates[0].NodeClaim, "SpotToSpotConsolidation is disabled, can't replace a spot node with a spot node")...)
-		}
 		return Command{}, nil
 	}
 

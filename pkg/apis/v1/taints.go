@@ -26,6 +26,7 @@ import (
 const (
 	DisruptedTaintKey    = apis.Group + "/disrupted"
 	UnregisteredTaintKey = apis.Group + "/unregistered"
+	StandbyTaintKey      = "karpenter.coralogix.net/standby"
 	RebootingTaintKey    = apis.Group + "/rebooting"
 )
 
@@ -39,6 +40,11 @@ var (
 	UnregisteredNoExecuteTaint = v1.Taint{
 		Key:    UnregisteredTaintKey,
 		Effect: v1.TaintEffectNoExecute,
+	}
+	// StandbyNoScheduleTaint holds an empty node out of ordinary scheduling until reactivation or reclamation.
+	StandbyNoScheduleTaint = v1.Taint{
+		Key:    StandbyTaintKey,
+		Effect: v1.TaintEffectNoSchedule,
 	}
 	// `RebootingNoScheduleTaint` fences new scheduling until the node boots with a new bootID.
 	RebootingNoScheduleTaint = v1.Taint{

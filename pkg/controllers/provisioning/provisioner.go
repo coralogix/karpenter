@@ -267,7 +267,95 @@ func (p *Provisioner) consolidationWarnings(ctx context.Context, pods []*corev1.
 
 var ErrNodePoolsNotFound = errors.New("no nodepools found")
 
-//nolint:gocyclo
+// SchedulerFactory calculates the NodePool inputs once and reuses them across scheduling simulations.
+type SchedulerFactory struct {
+	provisioner *Provisioner
+	inputs      *scheduler.NodePoolInputs
+	baseline    *scheduler.SchedulerBaseline
+	opts        []scheduler.Options
+}
+
+func (p *Provisioner) NewSchedulerFactory(ctx context.Context, opts ...scheduler.Options) (*SchedulerFactory, error) {
+	nodePools, instanceTypes, err := p.listNodePoolsAndInstanceTypes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	inputs := scheduler.NewNodePoolInputs(ctx, p.recorder, nodePools, instanceTypes, opts...)
+	daemonSetPods, err := p.getDaemonSetPods(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("getting daemon pods, %w", err)
+	}
+	inputs = inputs.DeepCopy()
+	baseline := scheduler.NewSchedulerBaseline(ctx, inputs, daemonSetPods, opts...)
+	return &SchedulerFactory{provisioner: p, inputs: inputs, baseline: baseline, opts: opts}, nil
+}
+
+func (f *SchedulerFactory) NewScheduler(ctx context.Context, pods []*corev1.Pod, stateNodes []*state.StateNode, deletingPodUIDs sets.Set[types.UID]) (*scheduler.Scheduler, error) {
+	p := f.provisioner
+	phaseCtx, stop := scheduler.MeasureNewSchedulerPhase(ctx, scheduler.PhaseVolumeTopology)
+	pods, volumeReqs, err := p.getVolumeTopologyRequirements(phaseCtx, pods)
+	stop()
+	if err != nil {
+		return nil, fmt.Errorf("getting volume topology requirements, %w", err)
+	}
+	// Inject cluster-level default topology spread constraints (from --scheduler-config) into the scheduling-time pod
+	// copies for any pod that declares none of its own, mirroring kube-scheduler's PodTopologySpread plugin. This is
+	// done here, once at ingestion (before the first topology.Update), so all downstream machinery - TopologyGroup
+	// synthesis, ScheduleAnyway relaxation, and consolidation - flows through the existing per-pod path with no new
+	// logic. The injected constraints exist only on these scheduling-time copies and are never written back to the API
+	// server.
+	scheduler.NewDefaultTopologySpreadInjector(p.kubeClient).Inject(ctx, pods)
+	return f.newScheduler(ctx, pods, stateNodes, scheduler.NewLiveVolumeSource(p.kubeClient, volumeReqs), deletingPodUIDs)
+}
+
+func (f *SchedulerFactory) newScheduler(ctx context.Context, pods []*corev1.Pod, stateNodes []*state.StateNode, volumeSource scheduler.VolumeSource, deletingPodUIDs sets.Set[types.UID]) (*scheduler.Scheduler, error) {
+	p := f.provisioner
+	phaseCtx, stop := scheduler.MeasureNewSchedulerPhase(ctx, scheduler.PhaseNewTopology)
+	topology, err := scheduler.NewTopology(phaseCtx, p.kubeClient, p.cluster, stateNodes, f.inputs, pods, f.opts...)
+	stop()
+	if err != nil {
+		return nil, fmt.Errorf("tracking topology counts, %w", err)
+	}
+	return f.newSchedulerWithTopology(ctx, stateNodes, topology, volumeSource, deletingPodUIDs)
+}
+
+// newSchedulerWithTopology constructs one scheduler from a topology that was
+// prepared by the caller. This lets simulation attempts reuse a captured
+// topology without rebuilding it from the API.
+func (f *SchedulerFactory) newSchedulerWithTopology(ctx context.Context, stateNodes []*state.StateNode, topology *scheduler.Topology, volumeSource scheduler.VolumeSource, deletingPodUIDs sets.Set[types.UID]) (*scheduler.Scheduler, error) {
+	p := f.provisioner
+	allocator, err := f.newDynamicResourcesAllocator(ctx, stateNodes, deletingPodUIDs)
+	if err != nil {
+		return nil, err
+	}
+	return scheduler.NewSchedulerFromBaseline(ctx, p.kubeClient, f.baseline, p.cluster, stateNodes, topology, p.recorder, p.clock, volumeSource, allocator)
+}
+
+func (f *SchedulerFactory) newPreparedScheduler(ctx context.Context, prepared *scheduler.PreparedSchedulerState, stateNodes []*state.StateNode, topology *scheduler.Topology, volumeSource scheduler.VolumeSource, removedNodeNames sets.Set[string], deletingPodUIDs sets.Set[types.UID]) (*scheduler.Scheduler, error) {
+	p := f.provisioner
+	allocator, err := f.newDynamicResourcesAllocator(ctx, stateNodes, deletingPodUIDs)
+	if err != nil {
+		return nil, err
+	}
+	return prepared.NewScheduler(ctx, p.kubeClient, p.cluster, topology, p.recorder, p.clock, volumeSource, removedNodeNames, allocator)
+}
+
+func (f *SchedulerFactory) newDynamicResourcesAllocator(ctx context.Context, stateNodes []*state.StateNode, deletingPodUIDs sets.Set[types.UID]) (*dynamicresources.Allocator, error) {
+	if options.FromContext(ctx).IgnoreDRARequests {
+		return nil, nil
+	}
+	p := f.provisioner
+	inClusterSlices, err := p.gatherResourceSlices(ctx, stateNodes)
+	if err != nil {
+		return nil, fmt.Errorf("gathering resourceslices, %w", err)
+	}
+	allocatedDevices, err := p.gatherAllocatedDevices(ctx, deletingPodUIDs)
+	if err != nil {
+		return nil, fmt.Errorf("gathering allocated devices, %w", err)
+	}
+	return dynamicresources.NewAllocator(inClusterSlices, allocatedDevices, dynamicresources.BuildAttributeBindings(f.inputs.InstanceTypes()), p.kubeClient, deletingPodUIDs), nil
+}
+
 func (p *Provisioner) NewScheduler(
 	ctx context.Context,
 	pods []*corev1.Pod,
@@ -275,9 +363,18 @@ func (p *Provisioner) NewScheduler(
 	deletingPodUIDs sets.Set[types.UID],
 	opts ...scheduler.Options,
 ) (*scheduler.Scheduler, error) {
+	factory, err := p.NewSchedulerFactory(ctx, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return factory.NewScheduler(ctx, pods, stateNodes, deletingPodUIDs)
+}
+
+//nolint:gocyclo
+func (p *Provisioner) listNodePoolsAndInstanceTypes(ctx context.Context) ([]*v1.NodePool, map[string][]*cloudprovider.InstanceType, error) {
 	nodePools, err := nodepoolutils.ListManaged(ctx, p.kubeClient, p.cloudProvider)
 	if err != nil {
-		return nil, fmt.Errorf("listing nodepools, %w", err)
+		return nil, nil, fmt.Errorf("listing nodepools, %w", err)
 	}
 	nodePools = lo.Filter(nodePools, func(np *v1.NodePool, _ int) bool {
 		if nodepoolutils.IsStatic(np) {
@@ -290,7 +387,7 @@ func (p *Provisioner) NewScheduler(
 		return np.DeletionTimestamp.IsZero()
 	})
 	if len(nodePools) == 0 {
-		return nil, ErrNodePoolsNotFound
+		return nil, nil, ErrNodePoolsNotFound
 	}
 
 	// nodeTemplates generated from NodePools are ordered by weight
@@ -298,6 +395,14 @@ func (p *Provisioner) NewScheduler(
 	// will always attempt to schedule on the first nodeTemplate
 	nodepoolutils.OrderByWeight(nodePools)
 
+	instanceTypes, err := p.getInstanceTypes(ctx, nodePools)
+	if err != nil {
+		return nil, nil, err
+	}
+	return nodePools, instanceTypes, nil
+}
+
+func (p *Provisioner) getInstanceTypes(ctx context.Context, nodePools []*v1.NodePool) (map[string][]*cloudprovider.InstanceType, error) {
 	instanceTypes := map[string][]*cloudprovider.InstanceType{}
 	for _, np := range nodePools {
 		its, err := p.cloudProvider.GetInstanceTypes(ctx, np)
@@ -318,53 +423,10 @@ func (p *Provisioner) NewScheduler(
 		}
 		instanceTypes[np.Name] = its
 	}
-
-	// Get volume topology requirements WITHOUT modifying pods.
-	// Volume requirements are passed separately and added to nodeRequirements only.
-	// Pods that fail volume topology lookup are excluded from scheduling.
-	pods, volumeReqs, err := p.getVolumeTopologyRequirements(ctx, pods)
-	if err != nil {
-		return nil, fmt.Errorf("getting volume topology requirements, %w", err)
-	}
-
-	// Inject cluster-level default topology spread constraints (from --scheduler-config) into the scheduling-time pod
-	// copies for any pod that declares none of its own, mirroring kube-scheduler's PodTopologySpread plugin. This is
-	// done here, once at ingestion (before the first topology.Update), so all downstream machinery - TopologyGroup
-	// synthesis, ScheduleAnyway relaxation, and consolidation - flows through the existing per-pod path with no new
-	// logic. The injected constraints exist only on these scheduling-time copies and are never written back to the API
-	// server.
-	scheduler.NewDefaultTopologySpreadInjector(p.kubeClient).Inject(ctx, pods)
-
-	// Calculate cluster topology, if a context error occurs, it is wrapped and returned
-	topology, err := scheduler.NewTopology(ctx, p.kubeClient, p.cluster, stateNodes, nodePools, instanceTypes, pods, opts...)
-	if err != nil {
-		return nil, fmt.Errorf("tracking topology counts, %w", err)
-	}
-	daemonSetPods, err := p.getDaemonSetPods(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("getting daemon pods, %w", err)
-	}
-
-	// Build the DRA device allocator for this scheduling loop. Slice/device gathering happens here (rather than in the
-	// scheduler) so the same filtering can be reused by other schedulers, e.g. disruption. When DRA support is disabled,
-	// the allocator is left nil and the scheduler short-circuits DRA pods.
-	var allocator *dynamicresources.Allocator
-	if !options.FromContext(ctx).IgnoreDRARequests {
-		inClusterSlices, err := p.gatherResourceSlices(ctx, stateNodes)
-		if err != nil {
-			return nil, fmt.Errorf("gathering resourceslices, %w", err)
-		}
-		allocatedDevices, err := p.gatherAllocatedDevices(ctx, deletingPodUIDs)
-		if err != nil {
-			return nil, fmt.Errorf("gathering allocated devices, %w", err)
-		}
-		allocator = dynamicresources.NewAllocator(inClusterSlices, allocatedDevices, dynamicresources.BuildAttributeBindings(instanceTypes), p.kubeClient, deletingPodUIDs)
-	}
-
-	// Pass volumeReqs to scheduler - added to nodeRequirements for NodeClaim zone selection
-	return scheduler.NewScheduler(ctx, p.kubeClient, nodePools, p.cluster, stateNodes, topology, instanceTypes, daemonSetPods, p.recorder, p.clock, volumeReqs, allocator, opts...), nil
+	return instanceTypes, nil
 }
 
+//nolint:gocyclo
 func (p *Provisioner) Schedule(ctx context.Context) (scheduler.Results, error) {
 	defer metrics.Measure(scheduler.DurationSeconds, map[string]string{scheduler.ControllerLabel: injection.GetControllerName(ctx)})()
 	start := time.Now()
@@ -472,6 +534,9 @@ func (p *Provisioner) Schedule(ctx context.Context) (scheduler.Results, error) {
 		// these nodeClaims don't have a name until they are created
 		filterVirtualPodMapping(results.ExistingNodeToPodMapping()))
 	results.Record(ctx, p.recorder, p.cluster)
+	if err := p.ReactivateStandby(ctx, results, StandbyReactivationSourceProvisioning); err != nil {
+		log.FromContext(ctx).Error(err, "reactivating standby nodes")
+	}
 	return results, nil
 }
 

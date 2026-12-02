@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/clock"
 	fakecr "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -30,6 +31,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
+	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/test"
 )
 
@@ -53,10 +55,12 @@ func BenchmarkNewTopology(b *testing.B) {
 				itsByNP[pool.Name] = instanceTypes
 			}
 
+			inputs := scheduling.NewNodePoolInputs(ctx, events.NewRecorder(&record.FakeRecorder{}), nodePools, itsByNP)
+
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if _, err := scheduling.NewTopology(ctx, client, cl, nil, nodePools, itsByNP, pods); err != nil {
+				if _, err := scheduling.NewTopology(ctx, client, cl, nil, inputs, pods); err != nil {
 					b.Fatalf("creating topology: %s", err)
 				}
 			}

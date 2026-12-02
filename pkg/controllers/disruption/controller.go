@@ -30,11 +30,8 @@ import (
 	"github.com/awslabs/operatorpkg/serrors"
 	"github.com/awslabs/operatorpkg/singleton"
 
-	"github.com/google/uuid"
 	"github.com/samber/lo"
-	"go.uber.org/multierr"
 	"k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/clock"
 	controllerruntime "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -45,6 +42,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
+	"sigs.k8s.io/karpenter/pkg/cxtracing"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
 	"sigs.k8s.io/karpenter/pkg/operator/injection"
@@ -55,24 +53,28 @@ import (
 )
 
 type Controller struct {
-	queue         *Queue
-	kubeClient    client.Client
-	cluster       *state.Cluster
-	provisioner   *provisioning.Provisioner
-	recorder      events.Recorder
-	clock         clock.Clock
-	cloudProvider cloudprovider.CloudProvider
-	clusterCost   *cost.ClusterCost
-	methods       []Method
-	mu            sync.Mutex
-	lastRun       map[string]time.Time
+	queue            *Queue
+	kubeClient       client.Client
+	nodePoolReader   client.Reader
+	cluster          *state.Cluster
+	provisioner      *provisioning.Provisioner
+	recorder         events.Recorder
+	clock            clock.Clock
+	cloudProvider    cloudprovider.CloudProvider
+	clusterCost      *cost.ClusterCost
+	disruptionPacing *DisruptionPacing
+	methods          []Method
+	mu               sync.Mutex
+	lastRun          map[string]time.Time
 }
 
 // pollingPeriod that we inspect cluster to look for opportunities to disrupt
 const pollingPeriod = 10 * time.Second
 
 type ControllerOptions struct {
-	methods []Method
+	methods          []Method
+	disruptionPacing *DisruptionPacing
+	nodePoolReader   client.Reader
 }
 
 func WithMethods(methods ...Method) option.Function[ControllerOptions] {
@@ -81,26 +83,52 @@ func WithMethods(methods ...Method) option.Function[ControllerOptions] {
 	}
 }
 
+func WithDisruptionPacing(pace *DisruptionPacing) option.Function[ControllerOptions] {
+	return func(o *ControllerOptions) { o.disruptionPacing = pace }
+}
+
+func WithNodePoolReader(reader client.Reader) option.Function[ControllerOptions] {
+	return func(o *ControllerOptions) { o.nodePoolReader = reader }
+}
+
 func NewController(ctx context.Context, clk clock.Clock, kubeClient client.Client, provisioner *provisioning.Provisioner,
 	cp cloudprovider.CloudProvider, recorder events.Recorder, cluster *state.Cluster, queue *Queue, clusterCost *cost.ClusterCost, opts ...option.Function[ControllerOptions]) *Controller {
 
-	o := option.Resolve(append([]option.Function[ControllerOptions]{WithMethods(NewMethods(ctx, clk, cluster, kubeClient, provisioner, cp, recorder, queue)...)}, opts...)...)
+	o := option.Resolve(opts...)
+	pace := o.disruptionPacing
+	if pace == nil {
+		pace = NewDisruptionPacing(clk)
+	}
+	methods := o.methods
+	if methods == nil {
+		methods = NewMethods(ctx, clk, cluster, kubeClient, provisioner, cp, recorder, queue, pace)
+	}
+	nodePoolReader := o.nodePoolReader
+	if nodePoolReader == nil {
+		nodePoolReader = kubeClient
+	}
 	return &Controller{
-		queue:         queue,
-		clock:         clk,
-		kubeClient:    kubeClient,
-		cluster:       cluster,
-		provisioner:   provisioner,
-		recorder:      recorder,
-		cloudProvider: cp,
-		clusterCost:   clusterCost,
-		lastRun:       map[string]time.Time{},
-		methods:       o.methods,
+		queue:            queue,
+		clock:            clk,
+		kubeClient:       kubeClient,
+		nodePoolReader:   nodePoolReader,
+		cluster:          cluster,
+		provisioner:      provisioner,
+		recorder:         recorder,
+		cloudProvider:    cp,
+		clusterCost:      clusterCost,
+		disruptionPacing: pace,
+		lastRun:          map[string]time.Time{},
+		methods:          methods,
 	}
 }
 
-func NewMethods(ctx context.Context, clk clock.Clock, cluster *state.Cluster, kubeClient client.Client, provisioner *provisioning.Provisioner, cp cloudprovider.CloudProvider, recorder events.Recorder, queue *Queue) []Method {
-	c := MakeConsolidation(clk, cluster, kubeClient, provisioner, cp, recorder, queue)
+func NewMethods(ctx context.Context, clk clock.Clock, cluster *state.Cluster, kubeClient client.Client, provisioner *provisioning.Provisioner, cp cloudprovider.CloudProvider, recorder events.Recorder, queue *Queue, paces ...*DisruptionPacing) []Method {
+	var pace *DisruptionPacing
+	if len(paces) > 0 {
+		pace = paces[0]
+	}
+	c := MakeConsolidation(clk, cluster, kubeClient, provisioner, cp, recorder, queue, pace)
 	methods := []Method{}
 	// Repair runs first: fixing a fault outranks any discretionary rebalance. Do not register the method while the
 	// feature gate is disabled, since candidate construction performs cluster-wide API and scheduling work.
@@ -112,11 +140,13 @@ func NewMethods(ctx context.Context, clk clock.Clock, cluster *state.Cluster, ku
 		// Delete empty nodes across all consolidation policies (WhenEmpty, WhenEmptyOrUnderutilized, Balanced).
 		NewEmptiness(c),
 		// Terminate and create replacement for drifted NodeClaims in Static NodePool
-		NewStaticDrift(cluster, provisioner, cp, recorder),
+		NewStaticDrift(cluster, provisioner, cp, recorder, pace),
 		// Terminate any NodeClaims that have drifted from provisioning specifications, allowing the pods to reschedule.
-		NewDrift(kubeClient, cluster, provisioner, recorder, clk),
+		NewDrift(kubeClient, cluster, provisioner, recorder, clk, pace),
 		// Attempt to identify multiple NodeClaims that we can consolidate simultaneously to reduce pod churn
 		NewMultiNodeConsolidation(c),
+		// Score-based consolidation for NodePools that opt in via annotation.
+		NewScoreBasedConsolidation(c),
 		// And finally fall back our single NodeClaim consolidation to further reduce cluster cost.
 		NewSingleNodeConsolidation(c),
 	}...)
@@ -136,6 +166,8 @@ func (c *Controller) Register(_ context.Context, m manager.Manager) error {
 //nolint:gocyclo
 func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 	ctx = injection.WithControllerName(ctx, c.Name())
+	ctx, endSpan := cxtracing.Start(ctx, disruptionLoopSpanName)
+	defer endSpan()
 
 	// this won't catch if the reconciler loop hangs forever, but it will catch other issues
 	c.logAbnormalRuns(ctx)
@@ -151,6 +183,9 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 	// a scheduling decision based on a smaller subset of nodes in our cluster state than actually exist.
 	if !c.cluster.Synced(ctx) {
 		return reconciler.Result{RequeueAfter: time.Second}, nil
+	}
+	if err := c.refreshDisruptionPacing(ctx); err != nil {
+		return reconciler.Result{}, fmt.Errorf("refreshing disruption pacing policy, %w", err)
 	}
 
 	// Karpenter taints nodes with a karpenter.sh/disruption taint as part of the disruption process while it progresses in memory.
@@ -172,11 +207,14 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 		}
 		return reconciler.Result{}, serrors.Wrap(fmt.Errorf("removing condition from nodeclaims, %w", err), "condition", v1.ConditionTypeDisruptionReason)
 	}
+	return c.reconcileMethods(ctx)
+}
 
+func (c *Controller) reconcileMethods(ctx context.Context) (reconciler.Result, error) {
 	// Attempt different disruption methods. We'll only let one method perform an action
 	for _, m := range c.methods {
 		c.recordRun(fmt.Sprintf("%T", m))
-		success, err := c.disrupt(ctx, m)
+		success, err := traceMethod(ctx, disruptionLoopSpanName, m, c.disrupt)
 		if err != nil {
 			if errors.IsConflict(err) {
 				return reconciler.Result{Requeue: true}, nil
@@ -226,25 +264,7 @@ func (c *Controller) disrupt(ctx context.Context, disruption Method) (bool, erro
 	if len(cmds) == 0 {
 		return false, nil
 	}
-
-	errs := make([]error, len(cmds))
-	workqueue.ParallelizeUntil(ctx, len(cmds), len(cmds), func(i int) {
-		cmd := cmds[i]
-
-		// Assign common fields
-		cmd.CreationTimestamp = c.clock.Now()
-		cmd.ID = uuid.New()
-		cmd.Method = disruption
-
-		// Attempt to disrupt
-		if err := c.queue.StartCommand(ctx, &cmd); err != nil {
-			errs[i] = fmt.Errorf("disrupting candidates, %w", err)
-		}
-	})
-	if err = multierr.Combine(errs...); err != nil {
-		return false, fmt.Errorf("disrupting candidates, %w", err)
-	}
-	return true, nil
+	return c.dispatchCommands(ctx, disruption, cmds)
 }
 
 func (c *Controller) recordRun(s string) {

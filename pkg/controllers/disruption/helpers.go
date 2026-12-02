@@ -24,6 +24,7 @@ import (
 
 	"github.com/awslabs/operatorpkg/serrors"
 	"github.com/samber/lo"
+	"go.opentelemetry.io/otel/attribute"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -40,6 +41,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
+	"sigs.k8s.io/karpenter/pkg/cxtracing"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
 	operatorlogging "sigs.k8s.io/karpenter/pkg/operator/logging"
@@ -51,6 +53,25 @@ import (
 )
 
 var errCandidateDeleting = fmt.Errorf("candidate is deleting")
+
+func measureSimulateSchedulingPhase(ctx context.Context, phase string) (context.Context, func()) {
+	metricStop := metrics.Measure(SimulateSchedulingPhaseDurationSeconds, map[string]string{simulateSchedulingPhaseLabel: phase})
+	return cxtracing.Measure(ctx, metricStop, "karpenter.disruption.simulate_scheduling."+phase, attribute.String("phase", phase))
+}
+
+func NewSchedulerFactory(ctx context.Context, provisioner *provisioning.Provisioner, schedulerOpts ...scheduling.Options) (*provisioning.SchedulerFactory, error) {
+	var opts []scheduling.Options
+	if options.FromContext(ctx).PreferencePolicy == options.PreferencePolicyIgnore {
+		opts = append(opts, scheduling.IgnorePreferences)
+	}
+	opts = append(opts, scheduling.MinValuesPolicy(options.FromContext(ctx).MinValuesPolicy))
+	opts = append(opts, schedulerOpts...)
+	factory, err := provisioner.NewSchedulerFactory(log.IntoContext(ctx, operatorlogging.NopLogger), opts...)
+	if err != nil {
+		return nil, fmt.Errorf("creating scheduler factory, %w", err)
+	}
+	return factory, nil
+}
 
 // SimulationOptions configures disruption-specific scheduling behavior.
 type SimulationOptions struct {
@@ -64,8 +85,30 @@ type SimulationOptions struct {
 func SimulateScheduling(ctx context.Context, kubeClient client.Client, cluster *state.Cluster, provisioner *provisioning.Provisioner, clk clock.Clock, recorder events.Recorder,
 	schedulerOpts []scheduling.Options, simulationOpts SimulationOptions, candidates ...*Candidate,
 ) (scheduling.Results, error) {
+	return simulateSchedulingWithOptions(ctx, kubeClient, cluster, provisioner, clk, recorder, schedulerOpts, simulationOpts, candidates...)
+}
+
+func simulateSchedulingWithOptions(ctx context.Context, kubeClient client.Client, cluster *state.Cluster, provisioner *provisioning.Provisioner, clk clock.Clock, recorder events.Recorder,
+	schedulerOpts []scheduling.Options, simulationOpts SimulationOptions, candidates ...*Candidate,
+) (scheduling.Results, error) {
+	factory, err := NewSchedulerFactory(ctx, provisioner, schedulerOpts...)
+	if err != nil {
+		return scheduling.Results{}, err
+	}
+	return simulateScheduling(ctx, kubeClient, cluster, provisioner, clk, recorder, factory, simulationOpts, candidates...)
+}
+
+//nolint:gocyclo
+func simulateScheduling(ctx context.Context, kubeClient client.Client, cluster *state.Cluster, provisioner *provisioning.Provisioner, clk clock.Clock, recorder events.Recorder,
+	schedulerFactory *provisioning.SchedulerFactory, simulationOpts SimulationOptions, candidates ...*Candidate,
+) (scheduling.Results, error) {
+	ctx, stopRoot := cxtracing.Measure(ctx, metrics.Measure(SimulateSchedulingDurationSeconds, map[string]string{}), "karpenter.disruption.simulate_scheduling")
+	defer stopRoot()
+
 	candidateNames := sets.NewString(lo.Map(candidates, func(t *Candidate, i int) string { return t.Name() })...)
+	_, stop := measureSimulateSchedulingPhase(ctx, phaseDeepCopyNodes)
 	nodes := cluster.DeepCopyNodes()
+	stop()
 	deletingNodes := nodes.Deleting()
 	stateNodes := lo.Filter(nodes.Active(), func(n *state.StateNode, _ int) bool {
 		return !candidateNames.Has(n.Name())
@@ -80,7 +123,10 @@ func SimulateScheduling(ctx context.Context, kubeClient client.Client, cluster *
 		return scheduling.Results{}, errCandidateDeleting
 	}
 
-	pods, err := provisioner.GetPendingPods(ctx)
+	// start by getting all pending pods
+	phaseCtx, stop := measureSimulateSchedulingPhase(ctx, phaseGetPendingPods)
+	pods, err := provisioner.GetPendingPods(phaseCtx)
+	stop()
 	if err != nil {
 		return scheduling.Results{}, fmt.Errorf("determining pending pods, %w", err)
 	}
@@ -116,27 +162,31 @@ func SimulateScheduling(ctx context.Context, kubeClient client.Client, cluster *
 	}
 	pods = append(pods, deletingNodePods...)
 
-	var opts []scheduling.Options
-	if options.FromContext(ctx).PreferencePolicy == options.PreferencePolicyIgnore {
-		opts = append(opts, scheduling.IgnorePreferences)
+	if schedulerFactory == nil {
+		var err error
+		schedulerFactory, err = NewSchedulerFactory(ctx, provisioner)
+		if err != nil {
+			return scheduling.Results{}, err
+		}
 	}
-	opts = append(opts, scheduling.MinValuesPolicy(options.FromContext(ctx).MinValuesPolicy))
-	opts = append(opts, schedulerOpts...)
 	// Both consolidation candidate pods and pods on already-deleting nodes are migrating off their current nodes, so
 	// the DRA allocator should treat the devices they hold as available for reallocation (and re-allocate their claims).
 	deletingPodUIDs := sets.New(lo.Map(append(candidatePods, deletingNodePods...), func(p *corev1.Pod, _ int) types.UID { return p.UID })...)
-	scheduler, err := provisioner.NewScheduler(
-		log.IntoContext(ctx, operatorlogging.NopLogger),
+	phaseCtx, stop = measureSimulateSchedulingPhase(ctx, phaseNewScheduler)
+	scheduler, err := schedulerFactory.NewScheduler(
+		log.IntoContext(phaseCtx, operatorlogging.NopLogger),
 		pods,
 		stateNodes,
 		deletingPodUIDs,
-		opts...,
 	)
+	stop()
 	if err != nil {
 		return scheduling.Results{}, fmt.Errorf("creating scheduler, %w", err)
 	}
 
-	results, err := scheduler.Solve(log.IntoContext(ctx, operatorlogging.NopLogger), pods)
+	phaseCtx, stop = measureSimulateSchedulingPhase(ctx, phaseSolve)
+	results, err := scheduler.Solve(log.IntoContext(phaseCtx, operatorlogging.NopLogger), pods)
+	stop()
 	if err != nil {
 		return scheduling.Results{}, fmt.Errorf("scheduling pods, %w", err)
 	}
@@ -200,8 +250,28 @@ func SimulateSchedulingWithReservedFallback(
 	terminateFirstEnabled bool,
 	simulationOpts SimulationOptions,
 ) (results scheduling.Results, terminateFirst bool, err error) {
+	replaceFirst := func(ctx context.Context, candidates ...*Candidate) (scheduling.Results, error) {
+		return SimulateScheduling(ctx, kubeClient, cluster, provisioner, clk, recorder, nil, simulationOpts, candidates...)
+	}
+	return simulateWithReservedFallback(ctx, replaceFirst, kubeClient, cluster, provisioner, clk, recorder, candidate, terminateFirstEnabled, simulationOpts)
+}
+
+// simulateWithReservedFallback is SimulateSchedulingWithReservedFallback with a caller-supplied pass 1, so a method
+// that prepared a SchedulingSimulator reuses it. Pass 2 changes the scheduler options, so it always simulates afresh.
+func simulateWithReservedFallback(
+	ctx context.Context,
+	replaceFirst func(context.Context, ...*Candidate) (scheduling.Results, error),
+	kubeClient client.Client,
+	cluster *state.Cluster,
+	provisioner *provisioning.Provisioner,
+	clk clock.Clock,
+	recorder events.Recorder,
+	candidate *Candidate,
+	terminateFirstEnabled bool,
+	simulationOpts SimulationOptions,
+) (results scheduling.Results, terminateFirst bool, err error) {
 	// Pass 1: replace-first feasibility.
-	results, err = SimulateScheduling(ctx, kubeClient, cluster, provisioner, clk, recorder, nil, simulationOpts, candidate)
+	results, err = replaceFirst(ctx, candidate)
 	if err != nil || results.AllNonPendingPodsScheduled() {
 		return results, false, err
 	}

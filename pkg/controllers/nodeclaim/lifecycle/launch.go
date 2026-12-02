@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
+	"sigs.k8s.io/karpenter/pkg/utils/insufficientcapacity"
 	nodeclaimutils "sigs.k8s.io/karpenter/pkg/utils/nodeclaim"
 	podutils "sigs.k8s.io/karpenter/pkg/utils/pod"
 )
@@ -95,6 +96,7 @@ func (l *Launch) launchNodeClaim(ctx context.Context, nodeClaim *v1.NodeClaim) (
 		switch {
 		case cloudprovider.IsInsufficientCapacityError(err):
 			l.recorder.Publish(InsufficientCapacityErrorEvent(nodeClaim, err))
+			insufficientcapacity.Record(nodeClaim.Labels[v1.NodePoolLabelKey], l.clock.Now())
 			l.publishPodInsufficientCapacityEvents(ctx, nodeClaim, err)
 			log.FromContext(ctx).Error(err, "failed launching nodeclaim")
 

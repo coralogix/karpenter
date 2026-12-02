@@ -27,11 +27,15 @@ const (
 	ConsolidationCandidate     = "ConsolidationCandidate"
 	ConsolidationRejected      = "ConsolidationRejected"
 	ConsolidationApproved      = "ConsolidationApproved"
+	InvalidEvacuationTimeout   = "InvalidEvacuationTimeout"
+	InvalidUtilizationWeight   = "InvalidUtilizationWeight"
+	InvalidReclamationDelay    = "InvalidReclamationDelay"
 
 	// provisioning/scheduling
-	FailedScheduling          = "FailedScheduling"
-	NoCompatibleInstanceTypes = "NoCompatibleInstanceTypes"
-	Nominated                 = "Nominated"
+	FailedScheduling             = "FailedScheduling"
+	NoCompatibleInstanceTypes    = "NoCompatibleInstanceTypes"
+	InvalidSimulationMaxCapacity = "InvalidSimulationMaxCapacity"
+	Nominated                    = "Nominated"
 
 	// node repair
 	NodeRepairBlocked = "NodeRepairBlocked"

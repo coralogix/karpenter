@@ -1,0 +1,147 @@
+# Score-based consolidation
+
+This fork adds an alternate consolidation disruption method for NodePools that opt in via annotation. It simulates single-node moves, merges pairs of nodes onto one new node when no single-node move helps, grows batch moves that empty several nodes at once, and ranks moves by a score combining normalized cost savings and unused CPU. Empty nodes are not deleted right away; they go on **standby** and are reclaimed later.
+
+## NodePool configuration
+
+```yaml
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: example
+  annotations:
+    karpenter.coralogix.net/score-based-consolidation: ""
+spec:
+  disruption:
+    consolidationPolicy: WhenEmptyOrUnderutilized
+    consolidateAfter: 0s
+```
+
+| Annotation | Meaning |
+|------------|---------|
+| `karpenter.coralogix.net/score-based-consolidation` | Opts the NodePool in (presence is enough; value is ignored). |
+| `karpenter.coralogix.net/utilization-weight` | How much unused CPU counts in the score. Default **0.25**; anything other than a positive number falls back to the default and raises an event on the NodePool. |
+| `karpenter.coralogix.net/reclamation-delay` | How long a node stays on standby before it may be deleted, with or without capacity decay. Default **15s**. |
+| `karpenter.coralogix.net/evacuation-timeout` | How long an evacuation may run before it is abandoned. Default **5m**. A move whose sources span NodePools uses the shortest. |
+| `karpenter.coralogix.net/reclamation-capacity-decay-half-life` | Turns on [capacity decay](#capacity-decay). How long the kept capacity takes to lose half its excess over active capacity. No default: without a valid value the pool reclaims every standby node after `reclamation-delay`. |
+| `karpenter.coralogix.net/reclamation-capacity-decay-insufficient-capacity-half-life` | The half-life while the pool's own NodeClaims have failed to launch for insufficient capacity within the insufficient-capacity window. Defaults to `reclamation-capacity-decay-half-life`. |
+| `karpenter.coralogix.net/reclamation-capacity-decay-insufficient-capacity-window` | How long after the pool's last insufficient-capacity launch failure the insufficient-capacity half-life applies. Default **1h**. |
+| `karpenter.coralogix.net/reclamation-capacity-decay-pools` | Comma-separated NodePool names whose active capacity counts toward this pool's kept capacity, such as an on-demand fallback pool. Ignored without a valid half-life. |
+
+The durations are Go durations. `0s` is taken literally; empty, malformed, or negative values fall back to the default and raise a Warning event on the NodePool. An invalid half-life turns capacity decay off, and an invalid insufficient-capacity half-life falls back to the normal half-life.
+
+Optional [disruption pacing](disruption-pacing.md) annotations apply as well.
+
+## How it works
+
+Annotated NodePools are handled by the score-based method instead of standard emptiness, single-node and multi-node consolidation. Drift is unchanged and still uses the standard drift methods and `Drifted` budgets.
+
+The fork limits single-node consolidation of other NodePools to one minute per search (upstream: three), because it runs in the same disruption loop and delays the score-based method while it runs.
+
+### Standby and reclamation
+
+Empty nodes are tainted `karpenter.coralogix.net/standby:NoSchedule` and annotated with the time they entered standby, rather than deleted. Marking a node that is already on standby, such as an evacuation source that emptied earlier, keeps that time. Standby requires `spec.disruption.consolidateAfter` to be set. Karpenter manages these marks; do not set them in manifests. Marking evicts nothing and uses no disruption budget. A node running a static pod is never marked, and a node with terminating pods is marked once they are gone.
+
+**Reclamation** deletes a node that is still empty and has been on standby for `reclamation-delay`. On a pool with capacity decay, it deletes only such nodes beyond the pool's kept capacity. The delay gives the scheduler time to see the standby taint, so a node is not deleted while a pod is being scheduled onto it. It uses the `Empty` reason and budgets and is not paced.
+
+Standby marking and reclamation run in their own loop, apart from the disruption loop, so score-based consolidation does not delay them. The loop runs a pass every second, and the next pass at once after it starts a command; a command that fails is retried on the next pass. Each pass also repairs standby marks, such as clearing standby from a node that gained a pod. Both loops compute disruption budgets from their own view of the cluster, so a pool can briefly exceed a budget by the nodes the other loop started in the meantime.
+
+#### Capacity decay
+
+```yaml
+metadata:
+  annotations:
+    karpenter.coralogix.net/reclamation-capacity-decay-half-life: "2m"
+    karpenter.coralogix.net/reclamation-capacity-decay-insufficient-capacity-half-life: "10m"
+    karpenter.coralogix.net/reclamation-capacity-decay-pools: "ondemand-fallback-node-pool"
+```
+
+On every standby loop pass, about once a second, a pool with capacity decay measures its **active capacity**: the allocatable CPU of initialized nodes that are neither standby nor being deleted, in the pool itself and in the pools it lists. Its **kept capacity** rises at once to any higher active capacity. Otherwise it falls toward the current active capacity, and the excess halves every half-life.
+
+The pool may keep standby nodes up to its kept capacity minus its own active capacity. Standby nodes that reclamation may not delete, such as nodes with `karpenter.sh/do-not-disrupt`, nominated nodes, nodes with buffer pods or nodes on standby for less than `reclamation-delay`, use up this allowance first. Then the newest standby nodes are kept while the remaining allowance covers at least half of each node's cores. The others are reclaimed, oldest first, within the `Empty` budget. A lone freed node therefore stays on standby for about one half-life, and never less than `reclamation-delay`.
+
+The insufficient-capacity half-life applies while the pool's own NodeClaims have failed to launch for insufficient capacity within the insufficient-capacity window (default 1h); failures in listed pools do not count. Core sees only launches that fail as a whole, not instance types the provider refuses within a launch that succeeds.
+
+Both the kept capacity and the failure record are in memory. After a restart, the kept capacity starts at the larger of the active capacity and the pool's own active and standby capacity, so a restart can only delay reclamation, and the normal half-life applies until the next failure.
+
+Capacity decay applies only to the pool that sets the half-life. Listed pools keep their own reclamation.
+
+### Reactivation
+
+A standby node counts as existing capacity for provisioning and disruption. If a scheduling result places pods on it, Karpenter clears the standby marks so the pods can bind, instead of launching a new node. Scheduling tries active nodes before standby nodes, and standby nodes cheapest first, so a pod reactivates a standby node only when no active node fits it, and then the cheapest standby node that fits. Upstream orders existing nodes by name; this fork keeps that order among active nodes and among standby nodes of the same price.
+
+### Evacuation
+
+On `WhenEmptyOrUnderutilized` pools, the method picks the move with the highest score and evacuates its source nodes: they are tainted, their workloads are evicted (respecting PodDisruptionBudgets, after any replacement is ready), and each is left on standby with its NodeClaim intact until it is reactivated or reclaimed. All sources of a move drain at the same time, and each goes on standby as soon as it is empty. Evacuation uses `Underutilized` budgets and pacing, which counts one node per source. If the sources are not all empty within `evacuation-timeout`, the evacuation is abandoned: sources already on standby stay there, and the rest take pods again. The abandonment is logged as `failed terminating nodes while executing a disruption command` with the timeout and what each unfinished source's last pass reported: normally its node and the pods it was waiting on (system-critical pods are listed only once ordinary pods are gone), otherwise the error that stopped that pass.
+
+Moves needing more than one new node are rejected. Each searched pass logs its decision, including why no move was chosen and how the chosen move's score was computed. The log counts kept moves rejected by validation by reason (`validationFailures`) and shows up to three kept moves besides the chosen one (`alternatives`, or `rejectedMoves` when none was chosen), each with its validation result and the validation error, such as which source node is no longer a candidate. It also counts the candidates that `Underutilized` budgets and pacing removed before the search (`budgetBlockedCandidates`, `pacingHeldCandidates`). When the search finishes without error, timeout or kept move after either removed a candidate, the reason is `blocked_by_budget` or, if no budget removed one, `held_by_pacing`.
+
+When no single-node move saves money and scores above zero, and the search's 15-second deadline has not passed, the method tries **pair moves**: two source nodes whose pods fit together on at most one new node, such as two half-full nodes that cannot move anywhere cheaper alone. A pair is tried only if it fits each source pool's `Underutilized` budget and [disruption pacing](disruption-pacing.md). When more than 256 pairs qualify, 256 are sampled, favouring nodes with low CPU use, so each pass tries a different sample. Half of the 256 go to pairs from one NodePool, because pods already running on a pool are likelier to fit on one replacement together than pods split across pools for a reason; when either kind has fewer pairs than its half, the other kind gets the rest. A pair moves like any other move: any new node launches first, then both sources drain and go on standby.
+
+After the 15-second validation delay, the method re-simulates its ten best moves on a fresh view of the cluster. It then grows **batch moves** from the three best of those that need no new node: other single-node moves that need no new node are added one at a time, and an addition is kept only if the whole batch still fits on existing or standby nodes, saves money, and scores higher than before. A batch never exceeds a source pool's `Underutilized` budget or the [disruption pacing](disruption-pacing.md) per-batch cap, and each starting move gets at most 32 joint simulations. The method runs the highest-scoring of the re-simulated moves and the grown batches.
+
+### Score
+
+Each move's **savings** are the source nodes' hourly prices minus the estimated price of any new node and of standby nodes that would be reactivated. A move is chosen only if both its savings and its score are positive. The score is the sum of two terms:
+
+- **Cost**: each source's price per CPU, relative to the average of its NodePool and capacity type, scaled by the fraction of the sources' price the move saves. Comparing within a capacity type stops cheap Spot nodes from always losing to on-demand ones.
+- **Utilization**: each source's unused CPU fraction, multiplied by `utilization-weight`.
+
+## Events
+
+| Event | On | When |
+|-------|----|------|
+| `ConsolidationCandidate` | Nodes and NodeClaims | The node is a source of the chosen move, after validation; for a batch or pair move, every source. Moves simulated during the search or batch growth raise no candidate events. |
+| `ConsolidationRejected` | Nodes and NodeClaims | The node is a source of a kept move that failed validation. The message gives the reason, such as `scheduling`, `budget`, `pacing` or `no_savings`. |
+| `Unconsolidatable` | Nodes and NodeClaims | Unchanged from upstream: simulation found the node cannot be consolidated. |
+| `DisruptionBlocked` | NodePool | The pool's `Underutilized` budget is used up by disruptions already in progress, such as running evacuations. A budget that allows no disruptions at all raises upstream's budget event instead. |
+| `DisruptionBlocked` | NodePool | [Disruption pacing](disruption-pacing.md) holds back all of the pool's candidates. |
+
+`DisruptionBlocked` events are deduplicated for one minute.
+
+The savings in `ConsolidationCandidate` and `ConsolidationRejected` messages and in the `disrupting node(s)` log are the move's savings as defined above, including reactivated standby nodes. The `disrupting node(s)` log of standby marking shows no savings, since marking removes no node.
+
+## Metrics
+
+Upstream disruption metrics are filled with `consolidation_type="score-based"`:
+
+- `karpenter_voluntary_disruption_decision_evaluation_duration_seconds`: duration of each pass.
+- `karpenter_voluntary_disruption_decisions_total`: commands started.
+- `karpenter_voluntary_disruption_failed_validations_total`: once per kept move that fails validation.
+- `karpenter_voluntary_disruption_consolidation_timeouts_total`: every search the 15-second deadline cut short, including searches that still found moves.
+
+The fork adds:
+
+- `karpenter_voluntary_disruption_score_based_move_evaluations_total{result}`: moves simulated by the search and by batch growth. `result` is `feasible` (saves money and scores above 0), `no_op` (nothing to do, or needs more than one new node), `no_savings`, `non_positive_score`, or `error`. A batch growth addition that validation rejects is not counted.
+- `karpenter_voluntary_disruption_score_based_moves_selected_total{kind}`: chosen moves. `kind` is `single`, `batch`, or `pair`.
+- `karpenter_nodeclaims_evacuated_total{nodepool, capacity_type}`: sources put on standby by an evacuation, once each. Evacuations delete nothing, so they never appear in `karpenter_nodeclaims_disrupted_total`.
+- `karpenter_voluntary_disruption_evacuation_duration_seconds{outcome}`: time from the start of an evacuation until it ends. `outcome` is `succeeded` when every source is on standby, or `failed` on timeout or another failure, even if some sources already reached standby.
+- `karpenter_nodes_standby_reactivated_total{nodepool, source}`: standby nodes reactivated. `source` is `provisioning` or `disruption`, whichever decision placed pods on the node.
+- `karpenter_nodes_standby_duration_seconds{nodepool, outcome}`: how long a node stayed on standby, recorded once when standby ends. `outcome` is `reactivated` when pods were placed on the node, `reclaimed` when a reclamation deletes it (measured up to when the reclamation started; a reclamation that fails records none of its nodes, and any it left on standby are recorded when they later leave it), or `repaired` when Karpenter cleared standby for another reason, such as a pod reaching the node without a scheduling result, or the NodePool no longer allowing standby nodes. Standby nodes deleted for other reasons, such as drift or expiration, are not recorded.
+- `karpenter_nodepools_standby_nodes{nodepool}`: standby nodes per NodePool, set on every standby loop pass. A NodePool's series disappears when the pool is deleted, stops using score-based consolidation, or can no longer hold standby nodes (`consolidateAfter: Never`).
+- `karpenter_nodepools_reclamation_kept_cpu{nodepool}`: the kept capacity in CPU cores of each NodePool with [capacity decay](#capacity-decay), set on every standby loop pass. A NodePool's series disappears when the pool is deleted or capacity decay turns off.
+
+## Spans
+
+Each disruption controller pass has one `karpenter.disruption.loop` span. Each method that runs in the pass has a child span named after the method, such as `karpenter.disruption.loop.ScoreBasedConsolidation` or `karpenter.disruption.loop.Emptiness`, with `outcome`: `command` when it started a command; `none` when it started nothing, including when pacing held back every command it computed; or `failed` with the error as the span status, even when some commands started. `command` and `failed` end the pass, so later methods have no span. Upstream methods' `karpenter.disruption.simulate_scheduling` spans nest directly under their method span.
+
+Each standby loop pass has one `karpenter.disruption.standby` span, with a child span per method in the same form: `karpenter.disruption.standby.StandbyMarking` and `karpenter.disruption.standby.Reclamation`, each with `outcome`. A pass that starts a command ends there, so reclamation has no span when marking started one; unlike in the disruption loop, a `failed` method does not end the pass.
+
+Each score-based pass has one `karpenter.disruption.score_based_consolidation` span, nested under `karpenter.disruption.loop.ScoreBasedConsolidation`. It carries the chosen move's `rank` (its position by search score; a batch move ranks as the move it grew from) and `kind`. Its children, prefixed with the pass span's name:
+
+- `.search`: building the simulator and the search. It has no children when no candidate is eligible. Otherwise its children `.search.single` and `.search.pair` (when the single phase found nothing before the deadline) carry `candidates`, `evaluated_moves` and `deadline_hit`.
+- `.validation_wait`: the rest of the validation delay after the search.
+- `.validate`: the fresh snapshot, candidate preparation and rescoring of the kept moves.
+- `.batch`: batch growth, with `seeds` and `joint_simulations`.
+
+`karpenter.disruption.simulate_scheduling` spans nest under the phase that ran them.
+
+## Rollback to upstream
+
+Rolling back to upstream Karpenter is safe and needs no manifest or CRD changes. Upstream ignores the annotations, and the NodePools resume standard emptiness and consolidation. Nodes may keep the standby taint; remove it manually so scheduling is not blocked:
+
+```sh
+kubectl taint nodes <node> karpenter.coralogix.net/standby:NoSchedule-
+```
+
+Leftover standby annotations are inert and disappear with the Node.

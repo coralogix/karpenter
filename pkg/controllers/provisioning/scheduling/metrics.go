@@ -17,19 +17,30 @@ limitations under the License.
 package scheduling
 
 import (
+	"context"
+
 	opmetrics "github.com/awslabs/operatorpkg/metrics"
 	"github.com/prometheus/client_golang/prometheus"
+	"go.opentelemetry.io/otel/attribute"
 	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"sigs.k8s.io/karpenter/pkg/cxtracing"
 	"sigs.k8s.io/karpenter/pkg/metrics"
 )
 
 const (
 	// ControllerLabel is an alias for the shared controller dimension. Its
 	// canonical description (help text) lives on metrics.Controller.
-	ControllerLabel    = metrics.ControllerLabel
-	schedulingIDLabel  = "scheduling_id"
-	schedulerSubsystem = "scheduler"
+	ControllerLabel                  = metrics.ControllerLabel
+	schedulingIDLabel                = "scheduling_id"
+	schedulerSubsystem               = "scheduler"
+	newSchedulerPhaseLabel           = "phase"
+	PhaseVolumeTopology              = "volume_topology"
+	PhaseNewTopology                 = "new_topology"
+	PhaseCalculateExistingNodeClaims = "calculate_existing_node_claims"
+	PhaseUpdateInverseAffinities     = "update_inverse_affinities"
+	PhaseTopologyUpdate              = "topology_update"
+	PhaseCountDomains                = "count_domains"
 )
 
 // SchedulingID describes the scheduling_id dimension. It is co-located here
@@ -39,7 +50,32 @@ var SchedulingID = opmetrics.Label{
 	Help: "A unique identifier for a scheduling simulation run.",
 }
 
+// NewSchedulerPhase describes the phase dimension of NewSchedulerPhaseDurationSeconds.
+var NewSchedulerPhase = opmetrics.Label{
+	Name: newSchedulerPhaseLabel,
+	Help: "The NewScheduler phase being measured, e.g. `new_topology`.",
+}
+
+// MeasureNewSchedulerPhase records a phase metric and span. Use the returned context only for
+// work inside the phase; pass the original ctx when starting sibling phases.
+func MeasureNewSchedulerPhase(ctx context.Context, phase string) (context.Context, func()) {
+	metricStop := metrics.Measure(NewSchedulerPhaseDurationSeconds, map[string]string{newSchedulerPhaseLabel: phase})
+	return cxtracing.Measure(ctx, metricStop, "karpenter.scheduler.new."+phase, attribute.String("phase", phase))
+}
+
 var (
+	NewSchedulerPhaseDurationSeconds = opmetrics.NewPrometheusHistogram(
+		crmetrics.Registry,
+		prometheus.HistogramOpts{
+			Namespace: metrics.Namespace,
+			Subsystem: schedulerSubsystem,
+			Name:      "new_scheduler_phase_duration_seconds",
+			Help:      "Duration of phases within NewScheduler in seconds. Labeled by phase.",
+			Buckets:   metrics.DurationBuckets(),
+		},
+		[]opmetrics.Label{NewSchedulerPhase},
+		opmetrics.Alpha,
+	)
 	DurationSeconds = opmetrics.NewPrometheusHistogram(
 		crmetrics.Registry,
 		prometheus.HistogramOpts{

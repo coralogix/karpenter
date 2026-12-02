@@ -39,6 +39,14 @@ type MultiNodeConsolidation struct {
 	validator Validator
 }
 
+// ShouldDisrupt is a predicate used to filter candidates
+func (m *MultiNodeConsolidation) ShouldDisrupt(ctx context.Context, cn *Candidate) bool {
+	if NodePoolUsesScoreBasedConsolidation(cn.NodePool) {
+		return false
+	}
+	return m.consolidation.ShouldDisrupt(ctx, cn)
+}
+
 func NewMultiNodeConsolidation(c consolidation, opts ...option.Function[MethodOptions]) *MultiNodeConsolidation {
 	o := option.Resolve(append([]option.Function[MethodOptions]{WithValidator(NewMultiConsolidationValidator(c))}, opts...)...)
 	return &MultiNodeConsolidation{
@@ -62,7 +70,9 @@ func (m *MultiNodeConsolidation) ComputeCommands(ctx context.Context, disruption
 	// would have violated the budget anyway, preserving the ordering
 	// and only considering a number of nodes that can be disrupted.
 	disruptableCandidates := make([]*Candidate, 0, len(candidates))
+	scopeBatchCounts := map[string]int{}
 	constrainedByBudgets := false
+	constrainedByDisruptionPacing := false
 	for _, candidate := range candidates {
 		// If there's disruptions allowed for the candidate's nodepool,
 		// add it to the list of candidates, and decrement the budget.
@@ -70,8 +80,18 @@ func (m *MultiNodeConsolidation) ComputeCommands(ctx context.Context, disruption
 			constrainedByBudgets = true
 			continue
 		}
+		// Empty nodes are handled by the empty disruption method so their budgets remain correct.
+		if len(candidate.reschedulablePods) == 0 {
+			continue
+		}
+		scope := m.disruptionPacing.Scope(candidate.NodePool)
+		if !m.disruptionPacing.CandidateAllowed(candidate.NodePool, scopeBatchCounts[scope]) {
+			constrainedByDisruptionPacing = true
+			continue
+		}
 		// set constrainedByBudgets to true if any node was a candidate but was constrained by a budget
 		disruptableCandidates = append(disruptableCandidates, candidate)
+		scopeBatchCounts[scope]++
 		disruptionBudgetMapping[candidate.NodePool.Name]--
 	}
 
@@ -88,7 +108,7 @@ func (m *MultiNodeConsolidation) ComputeCommands(ctx context.Context, disruption
 		// if there are no candidates because of a budget, don't mark
 		// as consolidated, as it's possible it should be consolidatable
 		// the next time we try to disrupt.
-		if !constrainedByBudgets {
+		if !constrainedByBudgets && !constrainedByDisruptionPacing {
 			m.markConsolidated()
 		}
 		return []Command{}, nil
@@ -124,6 +144,10 @@ func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, 
 	}
 
 	lastSavedCommand := Command{}
+	simulator, err := NewConsolidationSchedulingSimulator(ctx, m.kubeClient, m.cluster, m.provisioner, m.clock, m.recorder, candidates...)
+	if err != nil {
+		return Command{}, nil, err
+	}
 	var lastSavedPerPool map[string]ScoreResult
 	// Defer rejection events until search completes to avoid log2(N) * pools
 	// duplicate emissions.
@@ -137,7 +161,7 @@ func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, 
 		candidatesToConsolidate := candidates[0 : mid+1]
 
 		// Pass the timeout context to ensure sub-operations can be canceled
-		cmd, err := m.computeConsolidation(timeoutCtx, candidatesToConsolidate...)
+		cmd, err := m.computeConsolidation(timeoutCtx, simulator, candidatesToConsolidate...)
 		// context deadline exceeded will return to the top of the loop and either return nothing or the last saved command
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {

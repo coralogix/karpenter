@@ -57,6 +57,7 @@ import (
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/controllers/nodeoverlay"
+	"sigs.k8s.io/karpenter/pkg/cxtracing"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
 	"sigs.k8s.io/karpenter/pkg/operator/injection"
@@ -112,6 +113,7 @@ type Operator struct {
 	EventRecorder       events.Recorder
 	Clock               clock.Clock
 	InstanceTypeStore   *nodeoverlay.InstanceTypeStore
+	tracingShutdown     func(context.Context) error
 	PredictionStore     *prediction.Store
 }
 
@@ -155,6 +157,9 @@ func NewOperator(o ...option.Function[Options]) (context.Context, *Operator) {
 	logger := serrors.NewLogger(zapr.NewLogger(logging.NewLogger(ctx, "controller")))
 	log.SetLogger(logger)
 	klog.SetLogger(logger)
+
+	tracingShutdown, initErr := cxtracing.Init(ctx)
+	lo.Must0(initErr, "failed to setup tracing")
 
 	// Client Config
 	config := ctrl.GetConfigOrDie()
@@ -265,6 +270,7 @@ func NewOperator(o ...option.Function[Options]) (context.Context, *Operator) {
 		EventRecorder:       events.NewRecorder(mgr.GetEventRecorderFor(AppName)), //nolint:staticcheck // SA1019: will be replaced by mgr.GetEventRecorder once events.Recorder is updated
 		Clock:               clock.RealClock{},
 		InstanceTypeStore:   instanceTypeStore,
+		tracingShutdown:     tracingShutdown,
 		PredictionStore:     predictionStore,
 	}
 }
@@ -277,6 +283,13 @@ func (o *Operator) WithControllers(ctx context.Context, controllers ...controlle
 }
 
 func (o *Operator) Start(ctx context.Context) {
+	if o.tracingShutdown != nil {
+		defer func() {
+			if err := o.tracingShutdown(context.Background()); err != nil {
+				log.FromContext(ctx).Error(err, "failed to shutdown tracing")
+			}
+		}()
+	}
 	wg := &sync.WaitGroup{}
 	wg.Go(func() {
 		lo.Must0(o.Manager.Start(ctx))
