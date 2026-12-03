@@ -35,6 +35,7 @@ func TestCostAndUtilizationScore(t *testing.T) {
 		{"zero price source", []sourceScore{{Price: 0, AllocatableCPU: 4, RequestedCPU: 0, Baseline: 1, UtilizationWeight: 1}, {Price: 4, AllocatableCPU: 4, RequestedCPU: 4, Baseline: 1, UtilizationWeight: 1}}, 0, nil, 1, 1},
 		{"zero baseline", []sourceScore{{Price: 4, AllocatableCPU: 4, RequestedCPU: 4, UtilizationWeight: 1}, {Price: 4, AllocatableCPU: 4, RequestedCPU: 2, Baseline: 1, UtilizationWeight: 1}}, 4, nil, 0, 0.5},
 		{"reactivated standby price reduces f", []sourceScore{{Price: 4, AllocatableCPU: 4, RequestedCPU: 2, Baseline: 0.5, UtilizationWeight: 1}}, 0, map[string]float64{"standby": 1}, 1.5, 0.5},
+		{"memory used more than CPU", []sourceScore{{Price: 4, AllocatableCPU: 4, RequestedCPU: 1, AllocatableMemory: 16, RequestedMemory: 12, Baseline: 0.5, UtilizationWeight: 1}}, 2, nil, 1, 0.25},
 		{"clamped requests and zero allocatable", []sourceScore{{Price: 4, AllocatableCPU: 4, RequestedCPU: -1, Baseline: 1, UtilizationWeight: 2}, {Price: 0, Baseline: 1, UtilizationWeight: 1}}, 0, nil, 1, 2},
 	}
 	for _, tc := range cases {

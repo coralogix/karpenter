@@ -59,6 +59,8 @@ type sourceScore struct {
 	Price             float64 `json:"price"`
 	AllocatableCPU    float64 `json:"allocatableCPU"`
 	RequestedCPU      float64 `json:"requestedCPU"`
+	AllocatableMemory float64 `json:"allocatableMemoryGiB"`
+	RequestedMemory   float64 `json:"requestedMemoryGiB"`
 	Baseline          float64 `json:"baseline"`
 	UtilizationWeight float64 `json:"utilizationWeight"`
 	NormalizedPrice   float64 `json:"normalizedPrice"`
@@ -143,6 +145,8 @@ func scoreMove(cmd Command, inputs scoreInputs) moveScore {
 			Price:             c.Price,
 			AllocatableCPU:    cpuCores(c.Allocatable()),
 			RequestedCPU:      cpuCores(c.PodRequests()),
+			AllocatableMemory: memoryGiB(c.Allocatable()),
+			RequestedMemory:   memoryGiB(c.PodRequests()),
 			Baseline:          inputs.pricePerCPUByCapacityKey[key],
 			UtilizationWeight: inputs.utilizationWeightByNodePool[c.NodePool.Name],
 		})
@@ -179,7 +183,7 @@ func computeScore(newNodePrice float64, standbyPrices map[string]float64, source
 		if s.AllocatableCPU <= 0 {
 			s.UtilizationReason = "zero allocatable CPU"
 		} else {
-			s.Slack = (s.AllocatableCPU - math.Max(0, math.Min(s.RequestedCPU, s.AllocatableCPU))) / s.AllocatableCPU
+			s.Slack = measureSlack(*s)
 			score.Utilization += s.UtilizationWeight * s.Slack
 		}
 	}
@@ -201,4 +205,21 @@ func capacityKeyOf(n *state.StateNode) capacityKey {
 
 func cpuCores(resources corev1.ResourceList) float64 {
 	return float64(resources.Cpu().MilliValue()) / 1000
+}
+
+func memoryGiB(resources corev1.ResourceList) float64 {
+	return float64(resources.Memory().Value()) / (1 << 30)
+}
+
+func measureSlack(s sourceScore) float64 {
+	return 1 - math.Max(measureUsedFraction(s.RequestedCPU, s.AllocatableCPU), measureUsedFraction(s.RequestedMemory, s.AllocatableMemory))
+}
+
+// measureUsedFraction returns 0 when nothing is allocatable, so a node that does not report memory is measured by CPU
+// alone.
+func measureUsedFraction(requested, allocatable float64) float64 {
+	if allocatable <= 0 {
+		return 0
+	}
+	return math.Max(0, math.Min(requested/allocatable, 1))
 }

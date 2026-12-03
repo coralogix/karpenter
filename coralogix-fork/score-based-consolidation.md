@@ -1,6 +1,6 @@
 # Score-based consolidation
 
-This fork adds an alternate consolidation disruption method for NodePools that opt in via annotation. It simulates single-node moves, merges pairs of nodes onto one new node when no single-node move helps, grows batch moves that empty several nodes at once, and ranks moves by a score combining normalized cost savings and unused CPU. Empty nodes are not deleted right away; they go on **standby** and are reclaimed later.
+This fork adds an alternate consolidation disruption method for NodePools that opt in via annotation. It simulates single-node moves, merges pairs of nodes onto one new node when no single-node move helps, grows batch moves that empty several nodes at once, and ranks moves by a score combining normalized cost savings and unused CPU or memory. Empty nodes are not deleted right away; they go on **standby** and are reclaimed later.
 
 ## NodePool configuration
 
@@ -20,7 +20,7 @@ spec:
 | Annotation | Meaning |
 |------------|---------|
 | `karpenter.coralogix.net/score-based-consolidation` | Opts the NodePool in (presence is enough; value is ignored). |
-| `karpenter.coralogix.net/utilization-weight` | How much unused CPU counts in the score. Default **0.25**; anything other than a positive number falls back to the default and raises an event on the NodePool. |
+| `karpenter.coralogix.net/utilization-weight` | How much an underutilized node counts in the score. Default **0.25**; anything other than a positive number falls back to the default and raises an event on the NodePool. |
 | `karpenter.coralogix.net/reclamation-delay` | How long a node stays on standby before it may be deleted, with or without capacity decay. Default **15s**. |
 | `karpenter.coralogix.net/evacuation-timeout` | How long an evacuation may run before it is abandoned. Default **5m**. A move whose sources span NodePools uses the shortest. |
 | `karpenter.coralogix.net/reclamation-capacity-decay-half-life` | Turns on [capacity decay](#capacity-decay). How long the kept capacity takes to lose half its excess over active capacity. No default: without a valid value the pool reclaims every standby node after `reclamation-delay`. |
@@ -76,7 +76,7 @@ On `WhenEmptyOrUnderutilized` pools, the method picks the move with the highest 
 
 Moves needing more than one new node are rejected. Each searched pass logs its decision, including why no move was chosen and how the chosen move's score was computed. The log counts kept moves rejected by validation by reason (`validationFailures`) and shows up to three kept moves besides the chosen one (`alternatives`, or `rejectedMoves` when none was chosen), each with its validation result and the validation error, such as which source node is no longer a candidate. It also counts the candidates that `Underutilized` budgets and pacing removed before the search (`budgetBlockedCandidates`, `pacingHeldCandidates`). When the search finishes without error, timeout or kept move after either removed a candidate, the reason is `blocked_by_budget` or, if no budget removed one, `held_by_pacing`.
 
-When no single-node move saves money and scores above zero, and the search's 15-second deadline has not passed, the method tries **pair moves**: two source nodes whose pods fit together on at most one new node, such as two half-full nodes that cannot move anywhere cheaper alone. A pair is tried only if it fits each source pool's `Underutilized` budget and [disruption pacing](disruption-pacing.md). When more than 256 pairs qualify, 256 are sampled, favouring nodes with low CPU use, so each pass tries a different sample. Half of the 256 go to pairs from one NodePool, because pods already running on a pool are likelier to fit on one replacement together than pods split across pools for a reason; when either kind has fewer pairs than its half, the other kind gets the rest. A pair moves like any other move: any new node launches first, then both sources drain and go on standby.
+When no single-node move saves money and scores above zero, and the search's 15-second deadline has not passed, the method tries **pair moves**: two source nodes whose pods fit together on at most one new node, such as two half-full nodes that cannot move anywhere cheaper alone. A pair is tried only if it fits each source pool's `Underutilized` budget and [disruption pacing](disruption-pacing.md). When more than 256 pairs qualify, 256 are sampled, favouring nodes with low CPU or memory use, measured as in the score's utilization term below, so each pass tries a different sample. Half of the 256 go to pairs from one NodePool, because pods already running on a pool are likelier to fit on one replacement together than pods split across pools for a reason; when either kind has fewer pairs than its half, the other kind gets the rest. A pair moves like any other move: any new node launches first, then both sources drain and go on standby.
 
 After the 15-second validation delay, the method re-simulates its ten best moves on a fresh view of the cluster. It then grows **batch moves** from the three best of those that need no new node: other single-node moves that need no new node are added one at a time, and an addition is kept only if the whole batch still fits on existing or standby nodes, saves money, and scores higher than before. A batch never exceeds a source pool's `Underutilized` budget or the [disruption pacing](disruption-pacing.md) per-batch cap, and each starting move gets at most 32 joint simulations. The method runs the highest-scoring of the re-simulated moves and the grown batches.
 
@@ -85,7 +85,7 @@ After the 15-second validation delay, the method re-simulates its ten best moves
 Each move's **savings** are the source nodes' hourly prices minus the estimated price of any new node and of standby nodes that would be reactivated. A move is chosen only if both its savings and its score are positive. The score is the sum of two terms:
 
 - **Cost**: each source's price per CPU, relative to the average of its NodePool and capacity type, scaled by the fraction of the sources' price the move saves. Comparing within a capacity type stops cheap Spot nodes from always losing to on-demand ones.
-- **Utilization**: each source's unused CPU fraction, multiplied by `utilization-weight`.
+- **Utilization**: each source's unused fraction of CPU or memory, whichever is more used, multiplied by `utilization-weight`. A node with most of its memory requested scores low here even when its CPU is idle.
 
 ## Events
 
