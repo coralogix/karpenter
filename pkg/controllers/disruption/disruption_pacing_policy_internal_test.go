@@ -57,7 +57,7 @@ func TestDisruptionPacingGroupSharesCooldownAtExactBoundary(t *testing.T) {
 	}
 	cmd := paceCommandWithPods(first, 1)
 	start := clock.Now()
-	pacing.ChargePass([]DisruptionPacingSuccessfulStart{{Command: cmd, StartTime: start}})
+	pacing.ChargePass([]DisruptionPacingSuccessfulStart{{Command: cmd, StartTime: start}}, nil)
 	if pacing.CandidateAllowed(second, 0) {
 		t.Fatal("expected the shared group to be blocked after a successful start")
 	}
@@ -94,7 +94,7 @@ func TestDisruptionPacingBatchAppliesCapAndChargesOnlySuccessfulNodes(t *testing
 	start := clock.Now()
 	// The second command failed to start. Only one of the two reserved nodes
 	// should contribute to the two-minute cooldown for a 0.5/minute rate.
-	pacing.ChargePass([]DisruptionPacingSuccessfulStart{{Command: &commands[0], StartTime: start}})
+	pacing.ChargePass([]DisruptionPacingSuccessfulStart{{Command: &commands[0], StartTime: start}}, nil)
 	clock.Step(2*time.Minute - time.Nanosecond)
 	if pacing.CandidateAllowed(second, 0) {
 		t.Fatal("expected a one-node success to remain blocked until two minutes")
@@ -126,7 +126,7 @@ func TestDisruptionPacingBatchUsesSuccessfulCountAndLatestStart(t *testing.T) {
 	pacing.ChargePass([]DisruptionPacingSuccessfulStart{
 		{Command: &commands[0], StartTime: firstStart},
 		{Command: &commands[1], StartTime: latestStart},
-	})
+	}, nil)
 
 	clock.Step(4*time.Minute - time.Nanosecond)
 	if pacing.CandidateAllowed(first, 0) {
@@ -156,7 +156,7 @@ func testDisruptionPacingMembershipChange(t *testing.T, movedPool string) {
 	}
 	cmd := paceCommandWithPods(first, 1)
 	start := clock.Now()
-	pacing.ChargePass([]DisruptionPacingSuccessfulStart{{Command: cmd, StartTime: start}})
+	pacing.ChargePass([]DisruptionPacingSuccessfulStart{{Command: cmd, StartTime: start}}, nil)
 
 	if shouldMovePacingPool(movedPool, first.Name) {
 		first = groupedPacingNodePool("first", "group-h", "0.2", "1")
@@ -208,7 +208,7 @@ func TestDisruptionPacingRateChangesDoNotShortenCooldown(t *testing.T) {
 			if len(accepted) != 1 {
 				t.Fatalf("AdmitCommands() accepted %v, want one command", accepted)
 			}
-			pacing.ChargePass([]DisruptionPacingSuccessfulStart{{Command: cmd, StartTime: clock.Now()}})
+			pacing.ChargePass([]DisruptionPacingSuccessfulStart{{Command: cmd, StartTime: clock.Now()}}, nil)
 
 			elapsed := time.Duration(0)
 			if tc.name == "slower" {
@@ -377,7 +377,7 @@ func TestDisruptionPacingAdmissionSkipsPolicyChecksForEmptyCandidates(t *testing
 	if accepted := pacing.AdmitCommands(commands); len(accepted) != 2 || accepted[0] != 0 || accepted[1] != 1 {
 		t.Fatalf("AdmitCommands() accepted %v, want non-empty and empty commands under a one-node pass cap", accepted)
 	}
-	pacing.ChargePass([]DisruptionPacingSuccessfulStart{{Command: &commands[0], StartTime: clock.Now()}})
+	pacing.ChargePass([]DisruptionPacingSuccessfulStart{{Command: &commands[0], StartTime: clock.Now()}}, nil)
 	if accepted := pacing.AdmitCommands([]Command{*paceCommand(known)}); len(accepted) != 1 {
 		t.Fatalf("AdmitCommands() accepted %v, want empty command admitted during cooldown", accepted)
 	}
@@ -426,7 +426,7 @@ func TestDisruptionPacingConflictRecoveryPreservesCooldown(t *testing.T) {
 	if len(accepted) != 1 {
 		t.Fatalf("AdmitCommands() accepted %v, want one command", accepted)
 	}
-	pacing.ChargePass([]DisruptionPacingSuccessfulStart{{Command: cmd, StartTime: clock.Now()}})
+	pacing.ChargePass([]DisruptionPacingSuccessfulStart{{Command: cmd, StartTime: clock.Now()}}, nil)
 
 	inactive = groupedPacingNodePool("inactive", "stable-workloads", "0.3", "1")
 	pacing.Refresh([]*v1.NodePool{active, inactive}, nil)
@@ -472,7 +472,7 @@ func TestDisruptionPacingRejectsWholeMultiScopeCommands(t *testing.T) {
 	pacing.ChargePass([]DisruptionPacingSuccessfulStart{
 		{Command: &commands[1], StartTime: start},
 		{Command: &commands[3], StartTime: start},
-	})
+	}, nil)
 	if pacing.CandidateAllowed(first, 0) || pacing.CandidateAllowed(second, 0) {
 		t.Fatal("expected the accepted group command to charge its shared scope")
 	}
@@ -482,13 +482,22 @@ func TestDisruptionPacingRejectsWholeMultiScopeCommands(t *testing.T) {
 }
 
 func TestDisruptionPacingCanonicalAnnotationsAndFiniteRateValidation(t *testing.T) {
-	annotations := map[string]string{
-		v1.DisruptionPacingPerMinuteAnnotationKey: "0.20",
-		v1.DisruptionPacingPerBatchAnnotationKey:  "01",
+	cases := []struct {
+		perMinute string
+		rate      disruptionPacingRate
+	}{
+		{perMinute: "0.20", rate: disruptionPacingRate{minNodesPerMinute: 0.2, maxNodesPerMinute: 0.2}},
+		{perMinute: "0.40:1.0%:2", rate: disruptionPacingRate{minNodesPerMinute: 0.4, percentOfNodesPerMinute: 1, maxNodesPerMinute: 2}},
 	}
-	config := disruptionPacingConfigFor(&v1.NodePool{ObjectMeta: metav1.ObjectMeta{Name: "canonical", Annotations: annotations}})
-	if !config.configured || config.blocked || config.rate != 0.2 || config.maxNodesPerBatch != 1 {
-		t.Fatalf("canonical annotations produced config %+v", config)
+	for _, tc := range cases {
+		annotations := map[string]string{
+			v1.DisruptionPacingPerMinuteAnnotationKey: tc.perMinute,
+			v1.DisruptionPacingPerBatchAnnotationKey:  "01",
+		}
+		config := disruptionPacingConfigFor(&v1.NodePool{ObjectMeta: metav1.ObjectMeta{Name: "canonical", Annotations: annotations}})
+		if !config.configured || config.blocked || config.rate != tc.rate || config.maxNodesPerBatch != 1 {
+			t.Fatalf("canonical annotations %q produced config %+v", tc.perMinute, config)
+		}
 	}
 
 	malformed := paceTestNodePool("NaN", "1")
@@ -500,5 +509,12 @@ func TestDisruptionPacingCanonicalAnnotationsAndFiniteRateValidation(t *testing.
 	pacing.Refresh([]*v1.NodePool{malformed}, nil)
 	if pacing.CandidateAllowed(malformed, 0) {
 		t.Fatal("expected a malformed grouped rate to block non-empty pacing")
+	}
+
+	fixed := groupedPacingNodePool("fixed", "mixed-workloads", "0.4", "1")
+	scaled := groupedPacingNodePool("scaled", "mixed-workloads", "0.4:1%:2", "1")
+	pacing.Refresh([]*v1.NodePool{fixed, scaled}, nil)
+	if pacing.CandidateAllowed(fixed, 0) || pacing.CandidateAllowed(scaled, 0) {
+		t.Fatal("expected a fixed and a scaled member of one pacing group to block the group")
 	}
 }

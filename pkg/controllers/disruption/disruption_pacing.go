@@ -34,11 +34,23 @@ import (
 )
 
 type disruptionPacingConfig struct {
-	rate             float64
+	rate             disruptionPacingRate
 	maxNodesPerBatch int // 0 means unlimited
 	configured       bool
 	blocked          bool
 	error            string
+}
+
+// A fixed rate r is stored as minNodesPerMinute = maxNodesPerMinute = r with
+// percentOfNodesPerMinute 0.
+type disruptionPacingRate struct {
+	minNodesPerMinute       float64
+	percentOfNodesPerMinute float64
+	maxNodesPerMinute       float64
+}
+
+func (r disruptionPacingRate) rateFor(nodes int) float64 {
+	return math.Min(math.Max(r.percentOfNodesPerMinute/100*float64(nodes), r.minNodesPerMinute), r.maxNodesPerMinute)
 }
 
 type disruptionPacingPolicy struct {
@@ -330,12 +342,41 @@ func disruptionPacingConfigFor(np *v1.NodePool) disruptionPacingConfig {
 	return config
 }
 
-func parsePacingRate(raw string) (float64, error) {
-	rate, err := strconv.ParseFloat(raw, 64)
-	if err != nil || math.IsNaN(rate) || math.IsInf(rate, 0) || rate <= 0 {
+// parsePacingRate accepts a fixed rate ("0.2") or a scaled pacing rate
+// ("lower:pct%:upper", for example "0.4:1%:2").
+func parsePacingRate(raw string) (disruptionPacingRate, error) {
+	parts := strings.Split(raw, ":")
+	if len(parts) == 1 {
+		rate, err := parsePositiveFloat(raw)
+		return disruptionPacingRate{minNodesPerMinute: rate, maxNodesPerMinute: rate}, err
+	}
+	if len(parts) != 3 || !strings.HasSuffix(parts[1], "%") {
+		return disruptionPacingRate{}, fmt.Errorf("scaled rate must be lower:pct%%:upper")
+	}
+	lower, err := parsePositiveFloat(parts[0])
+	if err != nil {
+		return disruptionPacingRate{}, fmt.Errorf("scaled rate lower bound: %w", err)
+	}
+	percent, err := parsePositiveFloat(strings.TrimSuffix(parts[1], "%"))
+	if err != nil {
+		return disruptionPacingRate{}, fmt.Errorf("scaled rate percentage: %w", err)
+	}
+	upper, err := parsePositiveFloat(parts[2])
+	if err != nil {
+		return disruptionPacingRate{}, fmt.Errorf("scaled rate upper bound: %w", err)
+	}
+	if lower > upper {
+		return disruptionPacingRate{}, fmt.Errorf("scaled rate lower bound must not exceed upper bound")
+	}
+	return disruptionPacingRate{minNodesPerMinute: lower, percentOfNodesPerMinute: percent, maxNodesPerMinute: upper}, nil
+}
+
+func parsePositiveFloat(raw string) (float64, error) {
+	value, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value <= 0 {
 		return 0, fmt.Errorf("rate must be finite and positive")
 	}
-	return rate, nil
+	return value, nil
 }
 
 func parsePacingCap(raw string) (int, error) {
@@ -533,20 +574,22 @@ func recordAdmittedCommand(command disruptionPacingCommandAdmission, passCounts 
 }
 
 // ChargePass updates scope deadlines from successful StartCommand results in
-// one disruption-method pass.
-func (p *DisruptionPacing) ChargePass(starts []DisruptionPacingSuccessfulStart) {
+// one disruption-method pass. nodeCounts holds each NodePool's node count as
+// percentage disruption budgets count it.
+func (p *DisruptionPacing) ChargePass(starts []DisruptionPacingSuccessfulStart, nodeCounts map[string]int) {
 	if p == nil || len(starts) == 0 {
 		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for scope, charge := range aggregateSuccessfulStartCharges(p, starts) {
+	for scope, charge := range aggregateSuccessfulStartCharges(p, starts, nodeCounts) {
 		eligible := charge.start.Add(pacingCooldown(charge.count, charge.rate))
 		p.nextEligible[scope] = laterPacingDeadline(p.nextEligible[scope], eligible)
 	}
 }
 
-func aggregateSuccessfulStartCharges(p *DisruptionPacing, starts []DisruptionPacingSuccessfulStart) map[string]disruptionPacingCharge {
+func aggregateSuccessfulStartCharges(p *DisruptionPacing, starts []DisruptionPacingSuccessfulStart, nodeCounts map[string]int) map[string]disruptionPacingCharge {
+	scopeNodes := p.scopeNodeCountsLocked(nodeCounts)
 	charges := map[string]disruptionPacingCharge{}
 	for _, start := range starts {
 		if start.Command == nil {
@@ -566,13 +609,23 @@ func aggregateSuccessfulStartCharges(p *DisruptionPacing, starts []DisruptionPac
 			if start.StartTime.After(charge.start) {
 				charge.start = start.StartTime
 			}
-			if charge.rate == 0 || policy.config.rate < charge.rate {
-				charge.rate = policy.config.rate
+			if rate := policy.config.rate.rateFor(scopeNodes[policy.scope]); charge.rate == 0 || rate < charge.rate {
+				charge.rate = rate
 			}
 			charges[policy.scope] = charge
 		}
 	}
 	return charges
+}
+
+func (p *DisruptionPacing) scopeNodeCountsLocked(nodeCounts map[string]int) map[string]int {
+	scopeNodes := map[string]int{}
+	for poolName, count := range nodeCounts {
+		if policy, ok := p.policies[poolName]; ok {
+			scopeNodes[policy.scope] += count
+		}
+	}
+	return scopeNodes
 }
 
 type disruptionPacingCharge struct {

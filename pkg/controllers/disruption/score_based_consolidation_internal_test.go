@@ -414,7 +414,7 @@ func TestFilterCandidates_poolHeldBackByPacingExplainsItself(t *testing.T) {
 	paced.Name, paced.UID = "paced", "paced"
 	pacing := NewDisruptionPacing(clk)
 	pacing.Refresh([]*v1.NodePool{paced, unpaced}, nil)
-	pacing.ChargePass([]DisruptionPacingSuccessfulStart{{Command: &Command{Candidates: []*Candidate{{NodePool: paced, reschedulablePods: []*corev1.Pod{{}}}}}, StartTime: clk.Now()}})
+	pacing.ChargePass([]DisruptionPacingSuccessfulStart{{Command: &Command{Candidates: []*Candidate{{NodePool: paced, reschedulablePods: []*corev1.Pod{{}}}}}, StartTime: clk.Now()}}, nil)
 	held, kept := namedCandidate(t, "held", 1), namedCandidate(t, "kept", 1)
 	held.NodePool, kept.NodePool = paced, unpaced
 	held.reschedulablePods, kept.reschedulablePods = []*corev1.Pod{{}}, []*corev1.Pod{{}}

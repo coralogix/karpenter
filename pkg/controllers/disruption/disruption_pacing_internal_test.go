@@ -59,6 +59,10 @@ func paceCommandWithPods(np *v1.NodePool, count int) *Command {
 }
 
 func completePacingCommand(pacing *DisruptionPacing, command *Command) bool {
+	return completePacingCommandWithNodes(pacing, command, nil)
+}
+
+func completePacingCommandWithNodes(pacing *DisruptionPacing, command *Command, nodeCounts map[string]int) bool {
 	if pacing == nil || command == nil {
 		return false
 	}
@@ -66,7 +70,7 @@ func completePacingCommand(pacing *DisruptionPacing, command *Command) bool {
 	if len(accepted) == 0 {
 		return false
 	}
-	pacing.ChargePass([]DisruptionPacingSuccessfulStart{{Command: command, StartTime: pacing.clock.Now()}})
+	pacing.ChargePass([]DisruptionPacingSuccessfulStart{{Command: command, StartTime: pacing.clock.Now()}}, nodeCounts)
 	return true
 }
 
@@ -99,23 +103,28 @@ func TestCandidateAllowedRateCooldown(t *testing.T) {
 		name              string
 		rate, maxNodes    string
 		chargeCount       int
+		poolNodes         int
 		stillBlockedAfter time.Duration
 		allowedAfter      time.Duration
 	}{
 		{name: "unit rate", rate: "1", maxNodes: "", chargeCount: 1, stillBlockedAfter: 30 * time.Second, allowedAfter: 61 * time.Second},
 		{name: "fractional rate", rate: "0.5", maxNodes: "100", chargeCount: 1, stillBlockedAfter: 1 * time.Minute, allowedAfter: 2 * time.Minute},
 		{name: "weighted by node count", rate: "1", maxNodes: "100", chargeCount: 2, stillBlockedAfter: 1 * time.Minute, allowedAfter: 2 * time.Minute},
+		{name: "scaled rate lower bound for a small pool", rate: "0.4:1%:2", chargeCount: 1, poolNodes: 10, stillBlockedAfter: 149 * time.Second, allowedAfter: 151 * time.Second},
+		{name: "scaled rate between bounds", rate: "0.4:1%:2", chargeCount: 1, poolNodes: 120, stillBlockedAfter: 49 * time.Second, allowedAfter: 51 * time.Second},
+		{name: "scaled rate upper bound for a large pool", rate: "0.4:1%:2", chargeCount: 1, poolNodes: 1000, stillBlockedAfter: 29 * time.Second, allowedAfter: 31 * time.Second},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			testClock := clocktesting.NewFakeClock(time.Now())
 			pace := NewDisruptionPacing(testClock)
 			np := paceTestNodePool(tc.rate, tc.maxNodes)
+			pace.Refresh([]*v1.NodePool{np}, nil)
 
 			if !pace.CandidateAllowed(np, 0) {
 				t.Fatal("expected first admission before any charge")
 			}
-			if !completePacingCommand(pace, paceCommandWithPods(np, tc.chargeCount)) {
+			if !completePacingCommandWithNodes(pace, paceCommandWithPods(np, tc.chargeCount), map[string]int{np.Name: tc.poolNodes}) {
 				t.Fatal("expected command to be admitted")
 			}
 			if pace.CandidateAllowed(np, 0) {
@@ -141,6 +150,13 @@ func TestCandidateAllowedUnconfigured(t *testing.T) {
 	}{
 		{name: "unset", np: &v1.NodePool{ObjectMeta: metav1.ObjectMeta{Name: "default"}}},
 		{name: "invalid rate fails open", np: paceTestNodePool("0", "1")},
+		{name: "scaled rate missing percent sign", np: paceTestNodePool("0.4:1:2", "1")},
+		{name: "scaled rate with two parts", np: paceTestNodePool("0.4:1%", "1")},
+		{name: "scaled rate with four parts", np: paceTestNodePool("0.4:1%:2:3", "1")},
+		{name: "scaled rate with zero part", np: paceTestNodePool("0:1%:2", "1")},
+		{name: "scaled rate with negative part", np: paceTestNodePool("0.4:-1%:2", "1")},
+		{name: "scaled rate with non-finite part", np: paceTestNodePool("0.4:1%:Inf", "1")},
+		{name: "scaled rate with lower above upper", np: paceTestNodePool("2:1%:0.4", "1")},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

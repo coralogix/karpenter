@@ -70,6 +70,14 @@ _Avoid_: priority, nodePriorityScore
 A NodePool that cannot start further scored consolidation moves in this pass because its configurable disruption budget for the relevant reason allows none.
 _Avoid_: blocked pool
 
+**Pacing group**:
+A set of NodePools that share one pacing rate, batch cap and cooldown, because they carry the same `disruption-pacing-group` annotation.
+_Avoid_: pacing pool, shared pacing
+
+**Scaled pacing rate**:
+A pacing rate written `lower:pct%:upper`: `pct` percent of the nodes in the NodePool or pacing group per minute, kept between `lower` and `upper`.
+_Avoid_: dynamic rate, percentage pacing
+
 **Pacing-blocked pool**:
 A NodePool whose non-empty disruption is held back by pool-scoped pacing: invalid pacing configuration or an active rate cooldown for its pacing scope.
 _Avoid_: blocked pool, throttled pool

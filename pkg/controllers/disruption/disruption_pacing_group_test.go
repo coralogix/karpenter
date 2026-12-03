@@ -62,34 +62,42 @@ func groupedPacingNodePool(name, group, rate string, static bool) *v1.NodePool {
 	return test.NodePool(np)
 }
 
+// givenDriftedNodePerPool applies each NodePool with one drifted node that runs
+// a pod, plus idleNodesPerPool idle nodes that aren't drifted.
+func givenDriftedNodePerPool(idleNodesPerPool int, nodePools ...*v1.NodePool) {
+	rs := test.ReplicaSet()
+	ExpectApplied(ctx, env.Client, rs)
+	pods := paceReplicaSetPods(rs, len(nodePools))
+	var nodeClaims []*v1.NodeClaim
+	var nodes []*corev1.Node
+	for i, nodePool := range nodePools {
+		claims, poolNodes := paceConsolidatableNodes(nodePool, 1+idleNodesPerPool)
+		claims[0].StatusConditions().SetTrue(v1.ConditionTypeDrifted)
+		ExpectApplied(ctx, env.Client, nodePool)
+		ExpectApplied(ctx, env.Client, asObjects(claims)...)
+		ExpectApplied(ctx, env.Client, asObjects(poolNodes)...)
+		ExpectApplied(ctx, env.Client, pods[i])
+		ExpectManualBinding(ctx, env.Client, pods[i], poolNodes[0])
+		nodeClaims = append(nodeClaims, claims...)
+		nodes = append(nodes, poolNodes...)
+	}
+	ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
+}
+
+func usePacedDriftController() {
+	disruptionPacing = disruption.NewDisruptionPacing(env.Clock)
+	drift := disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, disruptionPacing)
+	disruptionController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
+		disruption.WithMethods(drift), disruption.WithDisruptionPacing(disruptionPacing))
+}
+
 var _ = Describe("Shared disruption pacing", func() {
 	It("shares the drift cooldown across NodePools", func() {
-		nodePools := []*v1.NodePool{
+		givenDriftedNodePerPool(0,
 			groupedPacingNodePool("shared-drift-a", "shared-drift", "0.2", false),
 			groupedPacingNodePool("shared-drift-b", "shared-drift", "0.20", false),
-		}
-		rs := test.ReplicaSet()
-		ExpectApplied(ctx, env.Client, rs)
-
-		nodeClaims := make([]*v1.NodeClaim, 0, len(nodePools))
-		nodes := make([]*corev1.Node, 0, len(nodePools))
-		for _, nodePool := range nodePools {
-			claims, poolNodes := paceConsolidatableNodes(nodePool, 1)
-			claims[0].StatusConditions().SetTrue(v1.ConditionTypeDrifted)
-			nodeClaims = append(nodeClaims, claims[0])
-			nodes = append(nodes, poolNodes[0])
-		}
-		pods := paceReplicaSetPods(rs, len(nodePools))
-		for i := range nodePools {
-			ExpectApplied(ctx, env.Client, nodePools[i], nodeClaims[i], nodes[i], pods[i])
-			ExpectManualBinding(ctx, env.Client, pods[i], nodes[i])
-		}
-		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
-
-		disruptionPacing = disruption.NewDisruptionPacing(env.Clock)
-		drift := disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, disruptionPacing)
-		disruptionController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
-			disruption.WithMethods(drift), disruption.WithDisruptionPacing(disruptionPacing))
+		)
+		usePacedDriftController()
 
 		ExpectSingletonReconciled(ctx, disruptionController)
 		commands := queue.GetCommands()
@@ -104,6 +112,28 @@ var _ = Describe("Shared disruption pacing", func() {
 		Expect(queue.GetCommands()).To(HaveLen(1))
 
 		env.Clock.Step(time.Second)
+		ExpectSingletonReconciled(ctx, disruptionController)
+		Expect(queue.GetCommands()).To(HaveLen(2))
+	})
+
+	It("scales the drift cooldown with the node count of the whole pacing group", func() {
+		// 5% of the group's 4 nodes is 0.2 nodes per minute, between the bounds:
+		// one non-empty start every five minutes. Either pool alone would give
+		// 0.1, the lower bound, and a ten-minute cooldown.
+		givenDriftedNodePerPool(1,
+			groupedPacingNodePool("scaled-drift-a", "scaled-drift", "0.1:5%:10", false),
+			groupedPacingNodePool("scaled-drift-b", "scaled-drift", "0.1:5%:10", false),
+		)
+		usePacedDriftController()
+
+		ExpectSingletonReconciled(ctx, disruptionController)
+		Expect(queue.GetCommands()).To(HaveLen(1))
+
+		env.Clock.Step(5*time.Minute - time.Second)
+		ExpectSingletonReconciled(ctx, disruptionController)
+		Expect(queue.GetCommands()).To(HaveLen(1))
+
+		env.Clock.Step(2 * time.Second)
 		ExpectSingletonReconciled(ctx, disruptionController)
 		Expect(queue.GetCommands()).To(HaveLen(2))
 	})
