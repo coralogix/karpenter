@@ -248,5 +248,5 @@ func recordSuccessfulPacingStart(pacing *disruption.DisruptionPacing, candidates
 	pacing.ChargePass([]disruption.DisruptionPacingSuccessfulStart{{
 		Command:   &command,
 		StartTime: env.Clock.Now(),
-	}})
+	}}, nil)
 }

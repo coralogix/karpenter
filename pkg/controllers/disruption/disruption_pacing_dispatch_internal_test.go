@@ -56,7 +56,7 @@ func TestSuccessfulStartAccountingUsesHandedOffCommand(t *testing.T) {
 	}
 
 	pacing := NewDisruptionPacing(clk)
-	pacing.ChargePass(successfulStarts)
+	pacing.ChargePass(successfulStarts, nil)
 	if pacing.CandidateAllowed(nodePool, 0) {
 		t.Fatal("expected the successful non-empty start to charge pacing")
 	}

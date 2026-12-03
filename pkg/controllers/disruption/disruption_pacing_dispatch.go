@@ -53,7 +53,8 @@ func (c *Controller) dispatchCommands(ctx context.Context, method Method, comman
 	results := c.startCommands(ctx, commands, accepted, c.queue.StartCommand)
 	successfulStarts, errs, started := c.collectCommandResults(method, results)
 	if paced {
-		c.disruptionPacing.ChargePass(successfulStarts)
+		nodeCounts, _ := NodePoolStats(c.cluster, method.Reason())
+		c.disruptionPacing.ChargePass(successfulStarts, nodeCounts)
 	}
 	if err := multierr.Combine(errs...); err != nil {
 		return false, fmt.Errorf("disrupting candidates, %w", err)
