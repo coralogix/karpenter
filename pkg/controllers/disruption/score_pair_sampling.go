@@ -64,11 +64,16 @@ type weightedCandidate struct {
 }
 
 func weighForSampling(c *Candidate) float64 {
-	allocatable := cpuCores(c.Allocatable())
-	if allocatable <= 0 {
+	allocatable, requests := c.Allocatable(), c.PodRequests()
+	if cpuCores(allocatable) <= 0 {
 		return minSamplingWeight
 	}
-	return math.Max(minSamplingWeight, 1-cpuCores(c.PodRequests())/allocatable)
+	return math.Max(minSamplingWeight, measureSlack(sourceScore{
+		AllocatableCPU:    cpuCores(allocatable),
+		RequestedCPU:      cpuCores(requests),
+		AllocatableMemory: memoryGiB(allocatable),
+		RequestedMemory:   memoryGiB(requests),
+	}))
 }
 
 // pairAllowed is validation's pre-compute check without the nomination check, which depends on the node. The rest
