@@ -80,6 +80,9 @@ var _ = Describe("Evacuation", func() {
 		refreshStandbyStates([]*corev1.Node{node, destination}, ExpectNodeClaims(ctx, env.Client))
 		reconcileStandby()
 		ExpectMetricGaugeValue(disruption.NodePoolStandbyNodes, 1, map[string]string{metrics.NodePoolLabel: pool.Name})
+		ExpectMetricGaugeValue(disruption.NodePoolStandbyAllocatable, node.Status.Allocatable.Cpu().AsApproximateFloat64(), map[string]string{
+			metrics.NodePoolLabel: pool.Name, metrics.ResourceTypeLabel: "cpu",
+		})
 	},
 		Entry("WhenEmptyOrUnderutilized", v1.ConsolidationPolicyWhenEmptyOrUnderutilized),
 		Entry("Balanced", v1.ConsolidationPolicyBalanced),
