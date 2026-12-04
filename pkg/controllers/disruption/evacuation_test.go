@@ -29,6 +29,7 @@ import (
 
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	"sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator"
 	"sigs.k8s.io/karpenter/pkg/metrics"
 	"sigs.k8s.io/karpenter/pkg/test"
 
@@ -39,6 +40,8 @@ import (
 var _ = Describe("Evacuation", func() {
 	BeforeEach(func() {
 		disruption.EvacuationDurationSeconds.Reset()
+		terminator.PodsDrainedTotal.Reset()
+		terminator.PodsEvictionRequestsTotal.Reset()
 	})
 
 	DescribeTable("blocks new pods while evacuating and leaves the source NodeClaim in standby", func(policy v1.ConsolidationPolicy) {
@@ -71,6 +74,8 @@ var _ = Describe("Evacuation", func() {
 			metrics.NodePoolLabel: pool.Name, metrics.CapacityTypeLabel: source.Labels[v1.CapacityTypeLabelKey],
 		})
 		ExpectMetricHistogramSampleCountValue("karpenter_voluntary_disruption_evacuation_duration_seconds", 1, map[string]string{"outcome": "succeeded"})
+		ExpectMetricCounterValue(terminator.PodsDrainedTotal, 1, map[string]string{metrics.ReasonLabel: string(v1.DisruptionReasonUnderutilized)})
+		ExpectMetricCounterValue(terminator.PodsEvictionRequestsTotal, 1, map[string]string{terminator.CodeLabel: "200"})
 
 		refreshStandbyStates([]*corev1.Node{node, destination}, ExpectNodeClaims(ctx, env.Client))
 		reconcileStandby()

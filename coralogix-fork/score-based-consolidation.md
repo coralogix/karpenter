@@ -110,6 +110,13 @@ Upstream disruption metrics are filled with `consolidation_type="score-based"`:
 - `karpenter_voluntary_disruption_failed_validations_total`: once per kept move that fails validation.
 - `karpenter_voluntary_disruption_consolidation_timeouts_total`: every search the 15-second deadline cut short, including searches that still found moves.
 
+Evacuation counts its evictions in the upstream pod metrics that termination uses:
+
+- `karpenter_pods_eviction_requests_total{code}`: every eviction request with an API status, by HTTP status code. A request refused by a PodDisruptionBudget counts as `429` on every evacuation pass that retries it. Pods already gone or replaced count as `404` or `409`.
+- `karpenter_pods_drained_total{reason}`: once per pod whose eviction was accepted, with `reason="Underutilized"`.
+
+`karpenter_pods_disruption_initiated_total` is unchanged: it counts at NodeClaim deletion, which evacuation never does.
+
 The fork adds:
 
 - `karpenter_voluntary_disruption_score_based_move_evaluations_total{result}`: moves simulated by the search and by batch growth. `result` is `feasible` (saves money and scores above 0), `no_op` (nothing to do, or needs more than one new node), `no_savings`, `non_positive_score`, or `error`. A batch growth addition that validation rejects is not counted.
