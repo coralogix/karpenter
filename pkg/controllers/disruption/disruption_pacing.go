@@ -585,6 +585,7 @@ func (p *DisruptionPacing) ChargePass(starts []DisruptionPacingSuccessfulStart, 
 	for scope, charge := range aggregateSuccessfulStartCharges(p, starts, nodeCounts) {
 		eligible := charge.start.Add(pacingCooldown(charge.count, charge.rate))
 		p.nextEligible[scope] = laterPacingDeadline(p.nextEligible[scope], eligible)
+		DisruptionPacingChargedNodesTotal.Add(float64(charge.count), map[string]string{pacingScopeLabel: scope})
 	}
 }
 

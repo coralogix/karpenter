@@ -94,6 +94,15 @@ The rate and cap are group-wide. The cap of `1` applies across both pools and al
 - Outstanding cooldown carries across rate or group-membership changes. Neither a slower nor a faster rate changes an existing deadline; the next successful start uses the rate from final admission and, for a scaled pacing rate, the node count at the moment of charging. State is in memory and resets on controller restart or leader failover.
 - When a grouped configuration becomes invalid, the whole group's non-empty consolidation and dynamic or static drift are blocked until all members agree again. Once corrected, processing resumes with the existing cooldown state.
 
+## Metrics
+
+Both metrics are labelled by `scope`, the pacing scope: `pool/<nodepool>` for a NodePool paced on its own, or `group/<group>` for a pacing group, so a group is reported once, not once per member.
+
+- `karpenter_voluntary_disruption_pacing_rate_per_minute{scope}`: the rate in effect, in nodes per minute, set on every disruption loop pass. For a scaled pacing rate it is the rate the next charge would use, from the current N. Only scopes with a valid, unblocked rate have a series; a scope's series disappears when its NodePool or group is deleted, stops being paced, or is blocked.
+- `karpenter_voluntary_disruption_pacing_charged_nodes_total{scope}`: non-empty candidates charged against the scope, counted when their commands start. It is the same count that sets the scope's next-eligible time, so it leaves out empty-node disruption and commands that failed to start. Score-based evacuations are counted when they start, not when their sources reach standby.
+
+Plotting the per-minute increase of the charged count against the rate shows whether pacing is what holds disruption back: where the two meet, it is.
+
 ## Rollback to upstream
 
 Rolling back the controller to upstream Karpenter is safe:

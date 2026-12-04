@@ -104,6 +104,8 @@ var _ = Describe("Non-empty node disruption pacing", func() {
 	var nodePool *v1.NodePool
 
 	BeforeEach(func() {
+		disruption.DisruptionPacingRatePerMinute.Reset()
+		disruption.DisruptionPacingChargedNodesTotal.Reset()
 		nodePool = test.NodePool(v1.NodePool{
 			Spec: v1.NodePoolSpec{
 				Disruption: v1.Disruption{
@@ -150,6 +152,28 @@ var _ = Describe("Non-empty node disruption pacing", func() {
 		env.Clock.Step(31 * time.Second)
 		ExpectSingletonReconciled(ctx, disruptionController)
 		Expect(queue.GetCommands()).To(HaveLen(1))
+	})
+
+	It("should report the scope's pacing rate and the nodes charged when a command starts", func() {
+		nodePool.Annotations = paceAnnotations("1.5", "100")
+		rs := test.ReplicaSet()
+		ExpectApplied(ctx, env.Client, rs)
+		nodeClaims, nodes := paceConsolidatableNodes(nodePool, 2)
+		pods := paceReplicaSetPods(rs, 3)
+		ExpectApplied(ctx, env.Client, rs, pods[0], pods[1], pods[2], nodeClaims[0], nodes[0], nodeClaims[1], nodes[1], nodePool)
+		ExpectManualBinding(ctx, env.Client, pods[0], nodes[0])
+		ExpectManualBinding(ctx, env.Client, pods[1], nodes[0])
+		ExpectManualBinding(ctx, env.Client, pods[2], nodes[1])
+		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
+
+		ExpectSingletonReconciled(ctx, disruptionController)
+
+		cmds := queue.GetCommands()
+		Expect(cmds).To(HaveLen(1))
+		Expect(cmds[0].Candidates).To(HaveLen(1))
+		scope := map[string]string{"scope": "pool/" + nodePool.Name}
+		ExpectMetricGaugeValue(disruption.DisruptionPacingRatePerMinute, 1.5, scope)
+		ExpectMetricCounterValue(disruption.DisruptionPacingChargedNodesTotal, 1, scope)
 	})
 
 	It("should pace multi-node consolidation by disrupted node count", func() {
