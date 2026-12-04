@@ -128,7 +128,7 @@ func (s *ScoreBasedConsolidation) ComputeCommands(ctx context.Context, _ map[str
 		return []Command{}, nil
 	}
 	trace.SpanFromContext(ctx).SetAttributes(attribute.Int("rank", choice.rank()), attribute.String("kind", string(choice.Chosen.Kind)))
-	return []Command{choice.Chosen.Command}, nil
+	return choice.Chosen.splitBySource(), nil
 }
 
 // filteredCandidates are the candidates a pass searches, and how many of the rest budgets and pacing removed.
@@ -274,6 +274,22 @@ type validatedMove struct {
 	Kind    moveKind
 	Command Command
 	Score   moveScore
+}
+
+// splitBySource splits a move without a new node into one command per source, so each source ends on its own
+// (ADR-0014), and leaves a move with a new node as one command. Every split command carries the whole placement and
+// reports its source's share of the savings, in proportion to source price.
+func (m validatedMove) splitBySource() []Command {
+	if len(m.Command.Replacements) > 0 {
+		return []Command{m.Command}
+	}
+	return lo.Map(m.Command.Candidates, func(candidate *Candidate, _ int) Command {
+		cmd := m.Command
+		cmd.Candidates = []*Candidate{candidate}
+		savings := m.Score.Savings * candidate.Price / m.Score.SourcePrice
+		cmd.scoreSavings = &savings
+		return cmd
+	})
 }
 
 func (m *move) validated() validatedMove {
