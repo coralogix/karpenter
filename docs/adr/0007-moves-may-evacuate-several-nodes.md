@@ -1,6 +1,6 @@
 # Moves may evacuate several nodes
 
-Status: accepted
+Status: accepted; partly superseded by [ADR-0014](0014-one-command-per-source-without-a-new-node.md) (a move without a new node starts one command per source)
 
 A move of score-based consolidation may start several evacuations in one command: a batch move, whose sources' pods all fit on existing or standby nodes, or a pair move, whose two sources' pods fit on at most one new node. No move needs more than one new node. Each evacuation still concerns one node and ends with that node in standby (ADR-0001).
 

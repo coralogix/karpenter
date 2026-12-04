@@ -9,7 +9,7 @@ A decision to take the pods off one node so that node can become standby.
 _Avoid_: compaction, consolidation
 
 **Evacuation timeout**:
-The longest an evacuation may run before it is abandoned and its node takes pods again.
+The longest an evacuation may run, counted from the start of its move, before it is abandoned and its node takes pods again.
 _Avoid_: drain timeout
 
 **Standby**:

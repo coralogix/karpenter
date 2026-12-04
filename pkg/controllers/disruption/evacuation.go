@@ -86,8 +86,8 @@ const (
 	evacuationFinished
 )
 
-// evacuate works on every source that is not finished, so all sources of a move drain at the same time (ADR-0007). An
-// error on one source does not stop the others.
+// evacuate works on every source that is not finished, so all sources of a command drain at the same time. Only a move
+// with a new node puts several sources in one command (ADR-0014). An error on one source does not stop the others.
 func (q *Queue) evacuate(ctx context.Context, cmd *Command) error {
 	if cmd.evacuationProgressByProviderID == nil {
 		cmd.evacuationProgressByProviderID = map[string]evacuationProgress{}
@@ -201,7 +201,7 @@ func (c Command) isScoreBasedEvacuation() bool {
 
 func commandEvacuationTimeout(cmd *Command, recorder events.Recorder) time.Duration {
 	pools := lo.UniqBy(lo.Map(cmd.Candidates, func(c *Candidate, _ int) *v1.NodePool { return c.NodePool }), func(np *v1.NodePool) string { return np.Name })
-	return lo.Min(lo.Map(pools, func(np *v1.NodePool, _ int) time.Duration { return evacuationTimeout(np, recorder) }))
+	return lo.Max(lo.Map(pools, func(np *v1.NodePool, _ int) time.Duration { return evacuationTimeout(np, recorder) }))
 }
 
 func evacuationTimeout(np *v1.NodePool, recorder events.Recorder) time.Duration {
