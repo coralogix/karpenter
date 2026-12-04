@@ -15,14 +15,15 @@ A pass that fails with an error writes no decision log, because the controller r
 
 Events describe only decisions that were made. Upstream simulation emits `ConsolidationCandidate` for every move it simulates, so score-based consolidation suppresses those during the search. It emits `ConsolidationCandidate` for the chosen move's sources only, and `ConsolidationRejected` for each kept move that failed validation. Upstream `Unconsolidatable` events are unchanged. A deduplicated `DisruptionBlocked` event on the NodePool covers the two cases upstream leaves silent: an `Underutilized` budget used up by disruptions already in progress, and pacing holding back all of a pool's candidates.
 
-Metrics reuse upstream disruption metrics with `consolidation_type="score-based"`. `consolidation_timeouts_total` counts every search the deadline cut short, not only searches that found nothing. The fork adds:
+Metrics reuse upstream disruption metrics with `consolidation_type="score-based"`. `consolidation_timeouts_total` counts every search the deadline cut short, not only searches that found nothing. Evacuation requests its own evictions (ADR-0005) but counts them in termination's `karpenter_pods_eviction_requests_total{code}` and `karpenter_pods_drained_total{reason}`, the same way termination does, so pod disruption panels include evacuations without new pod eviction metrics. `karpenter_pods_disruption_initiated_total` keeps its upstream meaning of pods on deleted NodeClaims. The fork adds:
 - `karpenter_voluntary_disruption_score_based_move_evaluations_total{result}`, for what the search rejects; `no_op` means nothing to do, or needs more than one new node, such as a pair on two new nodes;
 - `karpenter_voluntary_disruption_score_based_moves_selected_total{kind}`, for whether batch and pair moves are used;
 - `karpenter_nodeclaims_evacuated_total{nodepool, capacity_type}`, because evacuations delete nothing and so never appear in `nodeclaims_disrupted_total`;
 - `karpenter_voluntary_disruption_evacuation_duration_seconds{outcome}`;
 - `karpenter_nodes_standby_reactivated_total{nodepool, source}`, where the caller that clears standby supplies `source`, so nothing is stored on the node (ADR-0001);
 - `karpenter_nodes_standby_duration_seconds{nodepool, outcome}`, observed once when a node leaves standby: when it is reactivated, when standby is repaired, or when a reclamation command succeeds, measured up to when that command started. A failed reclamation records nothing, so a node it leaves on standby is not recorded twice. Nodes deleted by other methods are not recorded;
-- `karpenter_nodepools_standby_nodes{nodepool}`.
+- `karpenter_nodepools_standby_nodes{nodepool}`;
+- `karpenter_nodepools_standby_allocatable{nodepool, resource_type}`, the allocatable CPU and memory of those same standby nodes, so utilisation queries can leave standby capacity out. Only `cpu` and `memory` are exported, because no panel needs other resources.
 
 Tracing has one span per disruption controller pass, with a child span for each method and its outcome. The score-based method's span contains the search phases, the validation wait, validation, and batch growth.
 

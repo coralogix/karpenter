@@ -37,6 +37,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	"sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator"
 	terminatorevents "sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator/events"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/events"
@@ -158,14 +159,20 @@ func (q *Queue) evictEvacuationPod(ctx context.Context, node *corev1.Node, pod *
 		DeleteOptions: &metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &pod.UID}},
 	})
 	if err == nil {
+		terminator.PodsEvictionRequestsTotal.Inc(map[string]string{terminator.CodeLabel: "200"})
+		terminator.PodsDrainedTotal.Inc(map[string]string{metrics.ReasonLabel: reason})
 		q.recorder.Publish(terminatorevents.EvictPod(pod, reason))
 		return nil
+	}
+	var status apierrors.APIStatus
+	hasStatus := errors.As(err, &status)
+	if hasStatus {
+		terminator.PodsEvictionRequestsTotal.Inc(map[string]string{terminator.CodeLabel: fmt.Sprint(status.Status().Code)})
 	}
 	if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
 		return nil
 	}
-	var status apierrors.APIStatus
-	multiplePDBs := errors.As(err, &status) && status.Status().Message == "This pod has more than one PodDisruptionBudget, which the eviction subresource does not support."
+	multiplePDBs := hasStatus && status.Status().Message == "This pod has more than one PodDisruptionBudget, which the eviction subresource does not support."
 	if apierrors.IsTooManyRequests(err) || multiplePDBs {
 		message := "evicting pod violates a PDB"
 		if multiplePDBs {

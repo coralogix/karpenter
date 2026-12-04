@@ -119,7 +119,7 @@ func (l *StandbyLoop) runPass(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("building node pool map, %w", err)
 	}
-	recordStandbyNodes(l.cluster, nodePoolMap)
+	recordStandbyMetrics(l.cluster, nodePoolMap)
 	l.reclamation.ObservePass(nodePoolMap)
 	errs := []error{repairStandbyState(ctx, l.kubeClient, l.cluster, l.recorder, l.clock, nodePoolMap)}
 

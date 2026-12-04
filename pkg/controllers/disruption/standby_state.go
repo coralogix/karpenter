@@ -23,6 +23,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/samber/lo"
 	"go.uber.org/multierr"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -33,6 +35,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
 	disruptionutils "sigs.k8s.io/karpenter/pkg/utils/disruption"
+	"sigs.k8s.io/karpenter/pkg/utils/resources"
 	"sigs.k8s.io/karpenter/pkg/utils/standby"
 )
 
@@ -48,28 +51,49 @@ var (
 		[]opmetrics.Label{metrics.NodePool},
 		opmetrics.Alpha,
 	)
-	standbyNodesMetricStore = metrics.NewStore()
+	NodePoolStandbyAllocatable = opmetrics.NewPrometheusGauge(
+		crmetrics.Registry,
+		prometheus.GaugeOpts{
+			Namespace: metrics.Namespace,
+			Subsystem: metrics.NodePoolSubsystem,
+			Name:      "standby_allocatable",
+			Help:      "The allocatable capacity of the standby nodes in a score-based NodePool. Labeled by NodePool and resource type (cpu in cores, memory in bytes).",
+		},
+		[]opmetrics.Label{metrics.NodePool, metrics.ResourceType},
+		opmetrics.Alpha,
+	)
+	standbyMetricStore = metrics.NewStore()
 )
 
-// recordStandbyNodes sets the standby node count of every NodePool that keeps standby nodes, and removes the series of
-// NodePools that no longer do or were deleted.
-func recordStandbyNodes(cluster *state.Cluster, nodePoolMap map[string]*v1.NodePool) {
-	standbyNodesByPool := map[string]int{}
+// recordStandbyMetrics sets the standby node count and allocatable capacity of every NodePool that keeps standby nodes,
+// and removes the series of NodePools that no longer do or were deleted.
+func recordStandbyMetrics(cluster *state.Cluster, nodePoolMap map[string]*v1.NodePool) {
+	standbyNodesByPool := map[string][]*state.StateNode{}
 	for name, np := range nodePoolMap {
 		if scoreBasedStandbyPool(np) {
-			standbyNodesByPool[name] = 0
+			standbyNodesByPool[name] = nil
 		}
 	}
 	// Not Active(): the sources of a running evacuation stay marked for deletion after they reach standby.
 	for _, node := range cluster.DeepCopyNodes() {
 		pool := node.Labels()[v1.NodePoolLabelKey]
 		if _, ok := standbyNodesByPool[pool]; ok && !node.Deleted() && standby.HasStandbyTaint(node.Node) {
-			standbyNodesByPool[pool]++
+			standbyNodesByPool[pool] = append(standbyNodesByPool[pool], node)
 		}
 	}
-	standbyNodesMetricStore.ReplaceAll(lo.MapValues(standbyNodesByPool, func(count int, pool string) []*metrics.StoreMetric {
-		return []*metrics.StoreMetric{{GaugeMetric: NodePoolStandbyNodes, Value: float64(count), Labels: map[string]string{metrics.NodePoolLabel: pool}}}
+	standbyMetricStore.ReplaceAll(lo.MapValues(standbyNodesByPool, func(nodes []*state.StateNode, pool string) []*metrics.StoreMetric {
+		allocatable := resources.Merge(lo.Map(nodes, func(n *state.StateNode, _ int) corev1.ResourceList { return n.Allocatable() })...)
+		return []*metrics.StoreMetric{
+			{GaugeMetric: NodePoolStandbyNodes, Value: float64(len(nodes)), Labels: map[string]string{metrics.NodePoolLabel: pool}},
+			standbyAllocatableMetric(pool, corev1.ResourceCPU.String(), allocatable.Cpu()),
+			standbyAllocatableMetric(pool, corev1.ResourceMemory.String(), allocatable.Memory()),
+		}
 	}))
+}
+
+func standbyAllocatableMetric(pool, resourceType string, quantity *resource.Quantity) *metrics.StoreMetric {
+	return &metrics.StoreMetric{GaugeMetric: NodePoolStandbyAllocatable, Value: quantity.AsApproximateFloat64(),
+		Labels: map[string]string{metrics.NodePoolLabel: pool, metrics.ResourceTypeLabel: resourceType}}
 }
 
 // repairStandbyState reconciles standby marks on active nodes: orphan annotations, disqualified pools, non-empty nodes, and missing timestamps.

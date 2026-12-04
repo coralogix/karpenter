@@ -110,6 +110,13 @@ Upstream disruption metrics are filled with `consolidation_type="score-based"`:
 - `karpenter_voluntary_disruption_failed_validations_total`: once per kept move that fails validation.
 - `karpenter_voluntary_disruption_consolidation_timeouts_total`: every search the 15-second deadline cut short, including searches that still found moves.
 
+Evacuation counts its evictions in the upstream pod metrics that termination uses:
+
+- `karpenter_pods_eviction_requests_total{code}`: every eviction request with an API status, by HTTP status code. A request refused by a PodDisruptionBudget counts as `429` on every evacuation pass that retries it. Pods already gone or replaced count as `404` or `409`.
+- `karpenter_pods_drained_total{reason}`: once per pod whose eviction was accepted, with `reason="Underutilized"`.
+
+`karpenter_pods_disruption_initiated_total` is unchanged: it counts at NodeClaim deletion, which evacuation never does.
+
 The fork adds:
 
 - `karpenter_voluntary_disruption_score_based_move_evaluations_total{result}`: moves simulated by the search and by batch growth. `result` is `feasible` (saves money and scores above 0), `no_op` (nothing to do, or needs more than one new node), `no_savings`, `non_positive_score`, or `error`. A batch growth addition that validation rejects is not counted.
@@ -119,6 +126,7 @@ The fork adds:
 - `karpenter_nodes_standby_reactivated_total{nodepool, source}`: standby nodes reactivated. `source` is `provisioning` or `disruption`, whichever decision placed pods on the node.
 - `karpenter_nodes_standby_duration_seconds{nodepool, outcome}`: how long a node stayed on standby, recorded once when standby ends. `outcome` is `reactivated` when pods were placed on the node, `reclaimed` when a reclamation deletes it (measured up to when the reclamation started; a reclamation that fails records none of its nodes, and any it left on standby are recorded when they later leave it), or `repaired` when Karpenter cleared standby for another reason, such as a pod reaching the node without a scheduling result, or the NodePool no longer allowing standby nodes. Standby nodes deleted for other reasons, such as drift or expiration, are not recorded.
 - `karpenter_nodepools_standby_nodes{nodepool}`: standby nodes per NodePool, set on every standby loop pass. A NodePool's series disappears when the pool is deleted, stops using score-based consolidation, or can no longer hold standby nodes (`consolidateAfter: Never`).
+- `karpenter_nodepools_standby_allocatable{nodepool, resource_type}`: the summed allocatable capacity of the nodes `karpenter_nodepools_standby_nodes` counts, with `resource_type` `cpu` (cores) or `memory` (bytes), spelled as in `karpenter_nodes_allocatable`. It is 0 for a pool with no standby nodes, and its series appear and disappear with the pool's `standby_nodes` series. Subtract it from `karpenter_nodes_allocatable` so standby capacity doesn't count as unused capacity.
 - `karpenter_nodepools_reclamation_kept_cpu{nodepool}`: the kept capacity in CPU cores of each NodePool with [capacity decay](#capacity-decay), set on every standby loop pass. A NodePool's series disappears when the pool is deleted or capacity decay turns off.
 
 ## Spans

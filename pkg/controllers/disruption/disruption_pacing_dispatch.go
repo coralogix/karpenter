@@ -158,7 +158,13 @@ func isDisruptionPaced(method Method) bool {
 }
 
 func (c *Controller) refreshDisruptionPacing(ctx context.Context) error {
-	return c.refreshDisruptionPacingFrom(ctx, c.kubeClient)
+	if err := c.refreshDisruptionPacingFrom(ctx, c.kubeClient); err != nil {
+		return err
+	}
+	// The reason affects only the disrupting counts, which pacing doesn't use.
+	nodeCounts, _ := NodePoolStats(c.cluster, v1.DisruptionReasonUnderutilized)
+	c.disruptionPacing.recordRates(nodeCounts)
+	return nil
 }
 
 func (c *Controller) refreshDisruptionPacingForAdmission(ctx context.Context) error {
