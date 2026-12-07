@@ -64,8 +64,10 @@ func (s *ScoreBasedConsolidation) validationEvaluator(ctx context.Context, feasi
 	if err != nil {
 		return moveEvaluator{}, err
 	}
+	// A source a pod arrived on during the validation wait is no longer a candidate.
+	unprotected := lo.Reject(snapshot.candidates, func(c *Candidate, _ int) bool { return hasNewPods(c, s.clock, s.recorder) })
 	checks := rescoreChecks{
-		candidates:                 lo.KeyBy(snapshot.candidates, func(c *Candidate) string { return c.Name() }),
+		candidates:                 lo.KeyBy(unprotected, func(c *Candidate) string { return c.Name() }),
 		disruptionBudgetByNodePool: snapshot.disruptionBudgetByNodePool,
 		cluster:                    s.cluster,
 		pacing:                     s.disruptionPacing,

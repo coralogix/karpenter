@@ -131,19 +131,21 @@ func (s *ScoreBasedConsolidation) ComputeCommands(ctx context.Context, _ map[str
 	return choice.Chosen.splitBySource(), nil
 }
 
-// filteredCandidates are the candidates a pass searches, and how many of the rest budgets and pacing removed.
-// PacingBlockedPools also lists paced pools whose candidates were all empty and so stayed eligible.
+// filteredCandidates are the candidates a pass searches, and how many of the rest budgets, pacing and new-pod protection
+// removed. PacingBlockedPools also lists paced pools whose candidates were all empty and so stayed eligible.
 type filteredCandidates struct {
 	Eligible           []*Candidate
 	BudgetBlocked      int
 	PacingHeld         int
+	WithNewPods        int
 	BudgetBlockedPools []string
 	PacingBlockedPools []string
 }
 
-// blocked says whether budgets or pacing held back any pool, so a later pass may find a move without the cluster changing.
+// blocked says whether budgets, pacing or new-pod protection held back any candidate, so a later pass may find a move
+// without the cluster changing.
 func (f filteredCandidates) blocked() bool {
-	return len(f.BudgetBlockedPools) > 0 || len(f.PacingBlockedPools) > 0
+	return len(f.BudgetBlockedPools) > 0 || len(f.PacingBlockedPools) > 0 || f.WithNewPods > 0
 }
 
 func (s *ScoreBasedConsolidation) filterCandidates(snapshot clusterSnapshot) filteredCandidates {
@@ -166,6 +168,10 @@ func (s *ScoreBasedConsolidation) filterCandidates(snapshot clusterSnapshot) fil
 				filtered.PacingHeld++
 				continue
 			}
+		}
+		if hasNewPods(candidate, s.clock, s.recorder) {
+			filtered.WithNewPods++
+			continue
 		}
 		poolsWithValidCandidates.Insert(pool)
 		filtered.Eligible = append(filtered.Eligible, candidate)
