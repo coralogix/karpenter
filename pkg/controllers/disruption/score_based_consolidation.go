@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cxtracing"
 	"sigs.k8s.io/karpenter/pkg/events"
 	podutils "sigs.k8s.io/karpenter/pkg/utils/pod"
+	"sigs.k8s.io/karpenter/pkg/utils/standby"
 )
 
 var ScoreBasedConsolidationTimeoutDuration = 15 * time.Second
@@ -225,12 +226,12 @@ func (s *ScoreBasedConsolidation) searchForMoves(ctx context.Context, candidates
 	if len(candidates) == 0 {
 		return nil, searchStats{}, nil
 	}
-	compute, err := s.newComputer(ctx, candidates)
+	evaluator, err := s.newEvaluator(ctx, candidates, snapshot.scoringInputs)
 	if err != nil {
 		return nil, searchStats{}, err
 	}
 	search := moveSearch{
-		evaluator: moveEvaluator{compute: compute, inputs: snapshot.scoringInputs},
+		evaluator: evaluator,
 		budgets:   snapshot.disruptionBudgetByNodePool,
 		pacing:    s.disruptionPacing,
 		deadline:  deadline,
@@ -241,17 +242,28 @@ func (s *ScoreBasedConsolidation) searchForMoves(ctx context.Context, candidates
 	return moves, stats, nil
 }
 
-func (s *ScoreBasedConsolidation) newComputer(ctx context.Context, candidates []*Candidate) (consolidationComputer, error) {
+func (s *ScoreBasedConsolidation) newEvaluator(ctx context.Context, candidates []*Candidate, inputs scoringInputs) (moveEvaluator, error) {
 	simulator, err := NewConsolidationSchedulingSimulator(ctx, s.kubeClient, s.cluster, s.provisioner, s.clock, s.recorder, candidates...)
 	if err != nil {
-		return nil, err
+		return moveEvaluator{}, err
+	}
+	withoutMove, err := simulator.Simulate(ctx)
+	if err != nil {
+		return moveEvaluator{}, err
+	}
+	inputs.standbyReactivatedWithoutMove = sets.New[string]()
+	for _, n := range withoutMove.ExistingNodes {
+		if len(n.Pods) > 0 && standby.HasStandbyTaint(n.Node) {
+			inputs.standbyReactivatedWithoutMove.Insert(n.Name())
+		}
 	}
 	// Simulation announces every move it computes, but only the chosen move's sources get ConsolidationCandidate.
 	consolidationWithoutCandidateEvents := s.consolidation
 	consolidationWithoutCandidateEvents.recorder = withoutCandidateEvents{Recorder: s.recorder}
-	return func(ctx context.Context, candidates ...*Candidate) (Command, error) {
+	compute := func(ctx context.Context, candidates ...*Candidate) (Command, error) {
 		return consolidationWithoutCandidateEvents.computeConsolidation(ctx, simulator, candidates...)
-	}, nil
+	}
+	return moveEvaluator{compute: compute, inputs: inputs}, nil
 }
 
 type withoutCandidateEvents struct {

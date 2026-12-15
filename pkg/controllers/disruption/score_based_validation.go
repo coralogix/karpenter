@@ -70,7 +70,7 @@ func (s *ScoreBasedConsolidation) validationEvaluator(ctx context.Context, input
 	if err != nil {
 		return moveEvaluator{}, err
 	}
-	compute, err := s.newComputer(ctx, snapshot.candidates)
+	evaluator, err := s.newEvaluator(ctx, snapshot.candidates, inputs)
 	if err != nil {
 		return moveEvaluator{}, err
 	}
@@ -82,7 +82,8 @@ func (s *ScoreBasedConsolidation) validationEvaluator(ctx context.Context, input
 		cluster:                    s.cluster,
 		pacing:                     s.disruptionPacing,
 	}
-	return moveEvaluator{compute: checks.wrap(compute), inputs: inputs}, nil
+	evaluator.compute = checks.wrap(evaluator.compute)
+	return evaluator, nil
 }
 
 // notSimulatedError marks a move the checks rejected before compute, so batch growth does not count it as a

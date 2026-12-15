@@ -59,6 +59,16 @@ var _ = Describe("Standby reactivation", func() {
 		Expect(queue.GetCommands()).To(BeEmpty())
 		expectMarkedStandby(destinationNode)
 	})
+
+	It("does not charge a move for a standby node that a pending pod reactivates anyway", func() {
+		source, standbyNode := givenSourceAndStandbyNodeAPendingPodNeeds()
+
+		reconcileThroughValidationDelay(disruptionController)
+
+		Expect(queue.GetCommands()).To(HaveLen(1))
+		Expect(queuedSourceNode().Name).To(Equal(source.Name))
+		expectNotStandby(standbyNode)
+	})
 })
 
 // givenStandbyDestinationAndSource returns a standby node and a score-based source node running one pod.
@@ -113,4 +123,31 @@ func expectNotStandby(node *corev1.Node) {
 	Expect(env.Client.Get(ctx, client.ObjectKeyFromObject(node), node)).To(Succeed())
 	expectNodeWithoutStandbyTaint(node)
 	Expect(node.Annotations).NotTo(HaveKey(v1.StandbyNodeAnnotationKey))
+}
+
+// givenSourceAndStandbyNodeAPendingPodNeeds returns a source node whose pod fits on another active node, and a standby
+// node of the same instance type that a pending pod fits only on. Charging the move for the standby node cancels the
+// source's saving exactly.
+func givenSourceAndStandbyNodeAPendingPodNeeds() (source *corev1.Node, standbyNode *corev1.Node) {
+	nodePool := scoreBasedStandbyNodePool(v1.ConsolidationPolicyWhenEmptyOrUnderutilized,
+		map[string]string{v1.ReclamationDelayAnnotationKey: "1h"}, []v1.Budget{{Nodes: "100%"}})
+	nodeClaims, nodes := standbyTestNodeClaims(nodePool, 3)
+	active, source, standbyNode := nodes[0], nodes[1], nodes[2]
+	active.Annotations = map[string]string{v1.DoNotDisruptAnnotationKey: "true"}
+	standbyNode.Labels["standby-only"] = "true"
+
+	rs := test.ReplicaSet()
+	ExpectApplied(ctx, env.Client, rs)
+	Expect(env.Client.Get(ctx, client.ObjectKeyFromObject(rs), rs)).To(Succeed())
+	ExpectApplied(ctx, env.Client, nodePool, nodeClaims[0], active, nodeClaims[1], source, nodeClaims[2], standbyNode)
+	pods := paceReplicaSetPods(rs, 2)
+	ExpectApplied(ctx, env.Client, pods[0], pods[1])
+	ExpectManualBinding(ctx, env.Client, pods[0], active)
+	ExpectManualBinding(ctx, env.Client, pods[1], source)
+	refreshStandbyStates(nodes, nodeClaims)
+	reconcileStandby()
+	expectMarkedStandby(standbyNode)
+	ExpectApplied(ctx, env.Client, test.UnschedulablePod(test.PodOptions{NodeSelector: map[string]string{"standby-only": "true"}}))
+	refreshStandbyStates(nodes, nodeClaims)
+	return source, standbyNode
 }

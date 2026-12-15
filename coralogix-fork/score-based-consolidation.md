@@ -164,6 +164,7 @@ Each searched pass logs its decision, including why no move was chosen and how t
   - while it waits, how long until it can afford its share of the move it waits for (`wait`).
 - `waitingNodePools` lists the NodePools that waited in this pass.
 - Each logged move lists its `sources`, its `newNode` and its `reactivatedStandbyNodes`, each with its NodePool, price and unweighted capacity in vCPUe (`capacityVCPUe`).
+  `reactivatedStandbyNodes` lists only the standby nodes the move is [charged for](#score).
   Each node's capacity times its NodePool's `defragmentationScoreWeight`, added for sources and subtracted for the others, gives the move's `defragmentationVCPUe`.
 - Each logged move's `score` object shows:
   - its `score` and its gain (`gainVCPUe`);
@@ -189,13 +190,17 @@ Both are measured in **vCPUe**, one unit for CPU and memory: 1 vCPU or 8 GiB of 
 A node's capacity in vCPUe is its allocatable CPU in cores plus its allocatable memory in GiB divided by 8.
 
 - **Gain**: the move's defragmentation term plus its bill saving.
-  - The **defragmentation term** values packing pods onto fewer nodes: the capacity of the nodes the move empties, minus the capacity of any new node and of the standby nodes it would reactivate.
+  - The **defragmentation term** values packing pods onto fewer nodes: the capacity of the nodes the move empties, minus the capacity of any new node and of the standby nodes the move is charged for, described below.
     Each node's capacity counts at its own NodePool's **defragmentation score weight**, set with `defragmentation-score-weight`; a new node uses the weight of the NodePool it would launch in.
     The new node's capacity is that of the instance type its price was estimated from.
-  - The **bill saving** is the source nodes' hourly prices minus the estimated price of any new node and of the standby nodes it would reactivate.
+  - The **bill saving** is the source nodes' hourly prices minus the estimated price of any new node and of the standby nodes the move is charged for, described below.
     It is converted into vCPUe at the reference instance type's on-demand price per vCPUe, set with the [controller option](#controller-configuration).
 
   As a formula, gain = Σ weight × capacity of emptied nodes − Σ weight × capacity of nodes brought into use + bill saving ÷ reference price.
+
+  A move is charged only for the standby nodes it reactivates beyond those that pending pods would reactivate anyway.
+  Every simulation of a move also places the pending pods, and pods of nodes being deleted, so during a provisioning burst they land on standby nodes whatever the move does.
+  Karpenter simulates with no move, once for the search and once for validation, to find those standby nodes, and charges no move for them.
 - **Eviction cost**: the memory requests of the pods the move evicts from its sources, divided by 8 GiB.
   DaemonSet pods are not evicted and don't count.
   A move costs at least 0.125 vCPUe, the cost of 1 GiB, so a move whose pods request no memory still has a finite score.
@@ -298,7 +303,7 @@ Disruption budgets and [disruption pacing](disruption-pacing.md) still apply on 
 
 `DisruptionBlocked` events are deduplicated for one minute.
 
-The savings in `ConsolidationCandidate` and `ConsolidationRejected` messages are the move's bill saving as defined above, including reactivated standby nodes.
+The savings in `ConsolidationCandidate` and `ConsolidationRejected` messages are the move's bill saving as defined above, including the standby nodes the move is charged for.
 So are the savings in the `disrupting node(s)` log of a move with a new node.
 A move without a new node writes one `disrupting node(s)` line per source instead, each with that source's share of the move's savings in proportion to its price, so the shares add up to the move's savings.
 The `disrupting node(s)` log of standby marking shows no savings, since marking removes no node.
