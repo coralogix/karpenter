@@ -75,6 +75,7 @@ const (
 // Score-based consolidation's allowance shares, in percent per minute (ADR-0016).
 const (
 	ConsolidationAllowanceFromIdleCapacityAnnotationKey = "karpenter.coralogix.net/consolidation-allowance-from-idle-capacity"
+	ConsolidationAllowanceFromMissedSavingAnnotationKey = "karpenter.coralogix.net/consolidation-allowance-from-missed-saving"
 )
 
 // DefragmentationScoreWeightAnnotationKey sets how much a NodePool's capacity counts in a move's gain (ADR-0019).

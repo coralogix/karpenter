@@ -130,6 +130,7 @@ func (s *ScoreBasedConsolidation) ComputeCommands(ctx context.Context, _ map[str
 	if err != nil {
 		return []Command{}, err
 	}
+	s.allowances.recordMissedSaving(lo.MapValues(findBestMoves(sortPassedByScore(choice.Kept)), func(m *move, _ string) float64 { return missedSavingVCPUe(m.ValidationScore) }))
 	choice = selectMove(ctx, evaluator, s.recorder, choice.Kept, batchable, s.allowances.allowance)
 	if choice.Chosen.Move == nil {
 		// Every kept move passing validation means nothing ran only because NodePools wait for allowance. They are searched
@@ -274,10 +275,9 @@ type moveChoice struct {
 // afford its best move. A NodePool whose best move is not affordable waits.
 func selectMove(ctx context.Context, evaluator moveEvaluator, recorder events.Recorder, kept, batchable []*move, allowance allowanceFunc) moveChoice {
 	choice := moveChoice{Kept: kept}
-	passed := lo.Filter(kept, func(m *move, _ int) bool { return m.Validation == validationPassed })
-	slices.SortStableFunc(passed, func(a, b *move) int { return cmp.Compare(b.ValidationScore.Score, a.ValidationScore.Score) })
+	passed := sortPassedByScore(kept)
 	var affording sets.Set[string]
-	affording, choice.Waiting = pickBestMoves(passed, allowance)
+	affording, choice.Waiting = pickBestMoves(findBestMoves(passed), allowance)
 	fromAffording := func(sources []*Candidate) bool { return affording.HasAll(sourcePools(sources)...) }
 	options := lo.FilterMap(passed, func(m *move, _ int) (validatedMove, bool) {
 		return m.validated(), fromAffording(m.Command.Candidates) && affordable(calculateEvictionCostPerPool(m.Command.Candidates), allowance)
@@ -303,8 +303,15 @@ func selectMove(ctx context.Context, evaluator moveEvaluator, recorder events.Re
 	return choice
 }
 
-// pickBestMoves returns the NodePools that can afford their best move, and the share each other NodePool waits for.
-func pickBestMoves(passed []*move, allowance allowanceFunc) (sets.Set[string], map[string]float64) {
+// sortPassedByScore returns the kept moves that passed validation, highest validation score first.
+func sortPassedByScore(kept []*move) []*move {
+	passed := lo.Filter(kept, func(m *move, _ int) bool { return m.Validation == validationPassed })
+	slices.SortStableFunc(passed, func(a, b *move) int { return cmp.Compare(b.ValidationScore.Score, a.ValidationScore.Score) })
+	return passed
+}
+
+// findBestMoves returns each source NodePool's best move: the first of the highest-scoring passed moves with a source in it.
+func findBestMoves(passed []*move) map[string]*move {
 	best := map[string]*move{}
 	for _, m := range passed {
 		for _, c := range m.Command.Candidates {
@@ -313,6 +320,11 @@ func pickBestMoves(passed []*move, allowance allowanceFunc) (sets.Set[string], m
 			}
 		}
 	}
+	return best
+}
+
+// pickBestMoves returns the NodePools that can afford their best move, and the share each other NodePool waits for.
+func pickBestMoves(best map[string]*move, allowance allowanceFunc) (sets.Set[string], map[string]float64) {
 	affording := sets.New[string]()
 	waiting := map[string]float64{}
 	for pool, m := range best {
