@@ -21,6 +21,7 @@ import (
 
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
@@ -74,6 +75,8 @@ type scoringInputs struct {
 	referencePriceUSDPerVCPUeHour float64
 	// A NodePool missing from defragmentationWeightByNodePool has the default weight.
 	defragmentationWeightByNodePool map[string]float64
+	// Pending pods and pods on deleting nodes reactivate standbyReactivatedWithoutMove whatever the move does.
+	standbyReactivatedWithoutMove sets.Set[string]
 }
 
 // scoreMove reads the move's score inputs from the command and computeScore derives its score from them, so the formulas
@@ -85,7 +88,7 @@ func scoreMove(cmd Command, inputs scoringInputs) moveScore {
 		BroughtIntoUse:          measureNewNodes(cmd, inputs),
 	}
 	for _, n := range cmd.Results.ExistingNodes {
-		if len(n.Pods) > 0 && standby.HasStandbyTaint(n.Node) {
+		if len(n.Pods) > 0 && standby.HasStandbyTaint(n.Node) && !inputs.standbyReactivatedWithoutMove.Has(n.Name()) {
 			moveInputs.StandbyPricesUSDPerHour[n.Name()] = n.Price
 			moveInputs.BroughtIntoUse = append(moveInputs.BroughtIntoUse, inputs.weighCapacity(n.Labels()[v1.NodePoolLabelKey], n.Allocatable()))
 		}
