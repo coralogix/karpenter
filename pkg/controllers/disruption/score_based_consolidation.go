@@ -93,7 +93,7 @@ func (s *ScoreBasedConsolidation) ComputeCommands(ctx context.Context, _ map[str
 	defer func() {
 		// A failed pass writes no decision log; the controller reports the error.
 		if err == nil {
-			logScoreDecision(ctx, choice, stats, filtered, searchDuration)
+			logScoreDecision(ctx, choice, stats, filtered, snapshot.wasteByNodePool, searchDuration)
 		}
 	}()
 

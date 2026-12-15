@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/samber/lo"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/clock"
 
@@ -35,6 +36,7 @@ type clusterSnapshot struct {
 	// the number of its nodes already disrupting.
 	budgetUsedUpByDisruptionsInProgress map[string]int
 	scoreInputs                         scoreInputs
+	wasteByNodePool                     map[string]float64
 }
 
 // A nil onlyNodes builds candidates for every node.
@@ -55,6 +57,7 @@ func (s *ScoreBasedConsolidation) prepare(ctx context.Context, onlyNodes sets.Se
 	snapshot := clusterSnapshot{
 		disruptionBudgetByNodePool:          budgets,
 		budgetUsedUpByDisruptionsInProgress: budgetUsedUpByDisruptionsInProgress(nodes, nodePools, budgets, s.clock, s.Reason()),
+		wasteByNodePool:                     lo.MapValues(measureNodePoolWaste(nodes, nodePools), func(w nodePoolWaste, _ string) float64 { return w.vcpue() }),
 	}
 	for _, node := range nodes {
 		if onlyNodes != nil && !onlyNodes.Has(node.Name()) {
