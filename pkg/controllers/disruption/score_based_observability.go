@@ -96,7 +96,7 @@ func countMoveEvaluation(result string) {
 
 func logScoreDecision(ctx context.Context, choice moveChoice, stats searchStats, filtered filteredCandidates, duration time.Duration) {
 	fields := []interface{}{
-		"eligibleCandidates", len(filtered.Eligible), "pacingHeldCandidates", filtered.PacingHeld, "budgetBlockedCandidates", filtered.BudgetBlocked,
+		"eligibleCandidates", len(filtered.Eligible), "candidatesBlockedByDisruptionPacing", filtered.PacingHeld, "candidatesBlockedByDisruptionBudget", filtered.BudgetBlocked, "candidatesBlockedByNewPodProtection", filtered.WithNewPods,
 		"evaluatedMoves", stats.Evaluated, "keptMoves", len(choice.Kept),
 		"simulationErrors", stats.Errors, "noOp", stats.NoOp, "noSavings", stats.NoSavings, "nonPositiveScore", stats.NonPositiveScore,
 		"pairsEvaluated", stats.PairsEvaluated, "deadlineHit", stats.TimedOut, "duration", duration,
@@ -134,9 +134,9 @@ func logScoreDecision(ctx context.Context, choice moveChoice, stats searchStats,
 }
 
 // noMoveReason assumes kept moves were all validated, since a pass that errors before validating them logs nothing.
-// Budgets and pacing explain a pass only when its search finished cleanly and found nothing among the candidates they
-// left; errors, validation rejections and timeouts are more direct causes. Budgets go first because they are applied
-// first and are the hard limit.
+// Budgets, pacing and new-pod protection explain a pass only when its search finished cleanly and found nothing among
+// the candidates they left; errors, validation rejections and timeouts are more direct causes. They go in the order
+// they are applied, budgets first as the hard limit.
 func noMoveReason(kept int, stats searchStats, filtered filteredCandidates) string {
 	switch {
 	case stats.Errors > 0:
@@ -149,6 +149,8 @@ func noMoveReason(kept int, stats searchStats, filtered filteredCandidates) stri
 		return "blocked_by_budget"
 	case filtered.PacingHeld > 0:
 		return "held_by_pacing"
+	case filtered.WithNewPods > 0:
+		return "held_by_new_pod_protection"
 	case len(filtered.Eligible) == 0:
 		return "no_candidates"
 	case stats.NonPositiveScore > 0:
