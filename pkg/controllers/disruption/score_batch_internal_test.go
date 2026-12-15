@@ -37,7 +37,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/events"
 )
 
-func TestChooseMove_growsChosenMoveIntoBatchMoveThatOutscoresIt(t *testing.T) {
+func TestChooseMove_growsChosenMoveIntoBatchMoveThatGainsMore(t *testing.T) {
 	a, b := namedCandidate(t, "a", 1), namedCandidate(t, "b", 1)
 	kept := []*move{singleMove(a, 3)}
 	batchable := []*move{kept[0], singleMove(b, 2)}
@@ -62,13 +62,13 @@ func TestChooseMove_skipsAdditionNeedingNewNodeAndKeepsGrowing(t *testing.T) {
 	expectSources(t, cmd, "a", "c")
 }
 
-func TestChooseMove_skipsAdditionThatLowersScore(t *testing.T) {
+func TestChooseMove_skipsAdditionThatLowersGain(t *testing.T) {
 	a, b, c := namedCandidate(t, "a", 10), namedCandidate(t, "b", 1), namedCandidate(t, "c", 1)
 	kept := []*move{singleMove(a, 11)}
 	batchable := []*move{kept[0], singleMove(b, 2), singleMove(c, 2)}
 	fits := map[string]pscheduling.Results{
 		"a": {},
-		// Reactivating a standby node almost as expensive as both sources leaves little savings.
+		// Reactivating a standby node almost as expensive as both sources leaves little gain.
 		"a+b": {ExistingNodes: standbyReactivationResults("standby-costly", 10)},
 		"a+c": {},
 	}
@@ -137,7 +137,7 @@ func TestChooseMove_doesNotGrowMoveNeedingNewNode(t *testing.T) {
 	}
 }
 
-func TestChooseMove_runsHigherScoringBatchMoveOfTwoSeeds(t *testing.T) {
+func TestChooseMove_growsOnlyTheChosenMove(t *testing.T) {
 	a, b, c, d := namedCandidate(t, "a", 1), namedCandidate(t, "b", 1), namedCandidate(t, "c", 1), namedCandidate(t, "d", 3)
 	kept := []*move{singleMove(a, 5), singleMove(b, 4)}
 	batchable := []*move{kept[0], kept[1], singleMove(c, 2), singleMove(d, 2)}
@@ -145,7 +145,8 @@ func TestChooseMove_runsHigherScoringBatchMoveOfTwoSeeds(t *testing.T) {
 
 	cmd := expectBatchMoveSelection(t, jointlyResimulatedTo(fits, nil), kept, batchable)
 
-	expectSources(t, cmd, "b", "d")
+	// b+d would gain more, but b is not the chosen move.
+	expectSources(t, cmd, "a", "c")
 }
 
 func candidatesInPool(t *testing.T, pool *v1.NodePool, names ...string) []*Candidate {
@@ -190,7 +191,7 @@ func moveKey(candidates []*Candidate) string {
 }
 
 func singleMove(source *Candidate, searchScore float64) *move {
-	return &move{Command: Command{Candidates: []*Candidate{source}}, SearchScore: moveScore{Total: searchScore}}
+	return &move{Command: Command{Candidates: []*Candidate{source}}, SearchScore: moveScore{Score: searchScore}}
 }
 
 // jointlyResimulatedTo resimulates a move whose sorted source names, joined by "+", are a key of fits, and gives a move
@@ -212,7 +213,7 @@ func jointlyResimulatedTo(fits map[string]pscheduling.Results, needsNewNode []st
 func expectBatchMoveSelection(t *testing.T, compute consolidationComputer, kept, batchable []*move) Command {
 	t.Helper()
 	moves := sourcesOf(slices.Concat(kept, batchable))
-	return chooseMove(moveEvaluator{compute: compute, inputs: testScoreInputs(moves)}, events.NewRecorder(record.NewFakeRecorder(100)), kept, batchable).Command
+	return chooseMove(moveEvaluator{compute: compute, inputs: testScoringInputs(moves)}, events.NewRecorder(record.NewFakeRecorder(100)), kept, batchable).Command
 }
 
 func expectSources(t *testing.T, cmd Command, want ...string) {

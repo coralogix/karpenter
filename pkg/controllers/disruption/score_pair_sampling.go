@@ -68,12 +68,16 @@ func weighForSampling(c *Candidate) float64 {
 	if cpuCores(allocatable) <= 0 {
 		return minSamplingWeight
 	}
-	return math.Max(minSamplingWeight, measureSlack(sourceScore{
-		AllocatableCPU:    cpuCores(allocatable),
-		RequestedCPU:      cpuCores(requests),
-		AllocatableMemory: memoryGiB(allocatable),
-		RequestedMemory:   memoryGiB(requests),
-	}))
+	used := math.Max(measureUsedFraction(cpuCores(requests), cpuCores(allocatable)), measureUsedFraction(memoryGiB(requests), memoryGiB(allocatable)))
+	return math.Max(minSamplingWeight, 1-used)
+}
+
+// measureUsedFraction returns 0 when nothing is allocatable, so a node that does not report memory is weighed by CPU alone.
+func measureUsedFraction(requested, allocatable float64) float64 {
+	if allocatable <= 0 {
+		return 0
+	}
+	return math.Max(0, math.Min(requested/allocatable, 1))
 }
 
 // pairAllowed is validation's pre-compute check without the nomination check, which depends on the node. The rest

@@ -17,11 +17,19 @@ limitations under the License.
 package disruption
 
 import (
+	"fmt"
+	"math"
+	"strconv"
 	"time"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	disruptionevents "sigs.k8s.io/karpenter/pkg/controllers/disruption/events"
 	"sigs.k8s.io/karpenter/pkg/events"
+)
+
+const (
+	invalidDefragmentationScoreWeight = "InvalidDefragmentationScoreWeight"
+	defaultDefragmentationScoreWeight = 0.4
 )
 
 // readDurationAnnotation returns the annotation's duration, or nil when the annotation is absent or invalid. An invalid
@@ -37,4 +45,25 @@ func readDurationAnnotation(np *v1.NodePool, recorder events.Recorder, key, reas
 		return nil
 	}
 	return &duration
+}
+
+func readDefragmentationScoreWeight(np *v1.NodePool, recorder events.Recorder) float64 {
+	raw, ok := np.Annotations[v1.DefragmentationScoreWeightAnnotationKey]
+	if !ok {
+		return defaultDefragmentationScoreWeight
+	}
+	weight, err := parseNonNegativeFloat(raw)
+	if err != nil {
+		recorder.Publish(disruptionevents.InvalidNumber(np, v1.DefragmentationScoreWeightAnnotationKey, raw, fmt.Sprintf("%g", defaultDefragmentationScoreWeight), invalidDefragmentationScoreWeight))
+		return defaultDefragmentationScoreWeight
+	}
+	return weight
+}
+
+func parseNonNegativeFloat(raw string) (float64, error) {
+	value, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
+		return 0, fmt.Errorf("value must be finite and not negative")
+	}
+	return value, nil
 }

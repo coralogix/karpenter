@@ -38,18 +38,30 @@ const validationErrorReason = "error"
 
 var scoreBasedKeptMovesLimit = 10
 
-// validate rescores the kept moves on a fresh snapshot and returns the evaluator batch growth simulates with.
-func (s *ScoreBasedConsolidation) validate(ctx context.Context, feasible, batchable []*move) (moveEvaluator, []*move, error) {
+type validationStatus int
+
+const (
+	// validationNotRun is for moves outside the kept moves, which only batch moves use.
+	validationNotRun validationStatus = iota
+	validationPassed
+	// validationFailed means validation errored, so there is no rescored score.
+	validationFailed
+	validationNoGain
+)
+
+// validate rescores the kept moves on a fresh snapshot and returns the evaluator batch growth simulates with. It scores
+// with the search's inputs, so a pass that searched with a reference price keeps it.
+func (s *ScoreBasedConsolidation) validate(ctx context.Context, inputs scoringInputs, feasible, batchable []*move) (moveEvaluator, []*move, error) {
 	ctx, endSpan := cxtracing.Start(ctx, scoreBasedSpanName+".validate")
 	defer endSpan()
-	evaluator, err := s.validationEvaluator(ctx, feasible, batchable)
+	evaluator, err := s.validationEvaluator(ctx, inputs, feasible, batchable)
 	if err != nil {
 		return moveEvaluator{}, nil, err
 	}
 	return evaluator, validateKeptMoves(ctx, evaluator, s.recorder, feasible), nil
 }
 
-func (s *ScoreBasedConsolidation) validationEvaluator(ctx context.Context, feasible, batchable []*move) (moveEvaluator, error) {
+func (s *ScoreBasedConsolidation) validationEvaluator(ctx context.Context, inputs scoringInputs, feasible, batchable []*move) (moveEvaluator, error) {
 	sources := sets.New[string]()
 	for _, m := range slices.Concat(keptMoves(feasible), batchable) {
 		for _, c := range m.Command.Candidates {
@@ -72,7 +84,7 @@ func (s *ScoreBasedConsolidation) validationEvaluator(ctx context.Context, feasi
 		cluster:                    s.cluster,
 		pacing:                     s.disruptionPacing,
 	}
-	return moveEvaluator{compute: checks.wrap(compute), inputs: snapshot.scoreInputs}, nil
+	return moveEvaluator{compute: checks.wrap(compute), inputs: inputs}, nil
 }
 
 // notSimulatedError marks a move the checks rejected before compute, so batch growth does not count it as a
@@ -183,12 +195,10 @@ func rescore(ctx context.Context, evaluator moveEvaluator, m *move) {
 	}
 	m.Command, m.ValidationScore = fresh.Command, fresh.Score
 	switch fresh.Score.evaluationResult() {
-	case moveEvaluationNoSavings:
-		m.Validation = validationNoSavings
-	case moveEvaluationNonPositiveScore:
-		m.Validation = validationNonPositiveScore
-	default:
+	case moveEvaluationFeasible:
 		m.Validation = validationPassed
+	default:
+		m.Validation = validationNoGain
 	}
 }
 
@@ -198,4 +208,20 @@ func scoreBasedValidationFailureReason(err error) string {
 		return "pacing"
 	}
 	return getValidationFailureReason(err)
+}
+
+// failedValidation is a rejection by validation itself, not an error while simulating during it.
+func (m *move) failedValidation() bool {
+	return m.validationRejected() && m.FailureReason != validationErrorReason
+}
+
+func (m *move) validationRejected() bool {
+	return m.Validation != validationNotRun && m.Validation != validationPassed
+}
+
+func (m *move) validationFailureReason() string {
+	if m.Validation == validationNoGain {
+		return moveEvaluationNoGain
+	}
+	return m.FailureReason
 }

@@ -17,190 +17,133 @@ limitations under the License.
 package disruption
 
 import (
-	"fmt"
 	"math"
-	"strconv"
-	"time"
 
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
-	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
-	"sigs.k8s.io/karpenter/pkg/controllers/state"
-	"sigs.k8s.io/karpenter/pkg/events"
+	"sigs.k8s.io/karpenter/pkg/utils/resources"
 	"sigs.k8s.io/karpenter/pkg/utils/standby"
 )
-
-const defaultUtilizationWeight = 0.25
 
 // savingsTolerance is the hourly dollar amount below which savings are float rounding noise, not money. Prices carry at
 // most a few decimal places, while rounding error on sums of hourly prices stays many orders of magnitude below this.
 const savingsTolerance = 1e-9
 
+// gainTolerance is the gain, in vCPUe, below which a move's gain is float rounding noise.
+const gainTolerance = 1e-9
+
+// minEvictionCost is a move's least eviction cost, 1 GiB's worth, so a move whose pods request no memory still has a
+// finite score.
+const minEvictionCost = 1.0 / memoryGiBPerVCPUe
+
 type moveScore struct {
-	Total           float64            `json:"total"`
-	Savings         float64            `json:"savings"`
-	SourcePrice     float64            `json:"sourcePrice"`
-	NewNodePrice    float64            `json:"newNodePrice"`
-	StandbyPrices   map[string]float64 `json:"standbyPrices"`
-	SavingsFraction float64            `json:"savingsFraction"`
-	Cost            float64            `json:"cost"`
-	CostReason      string             `json:"costReason,omitempty"`
-	Utilization     float64            `json:"utilization"`
-	Sources         []sourceScore      `json:"sources"`
+	Score                   float64            `json:"score"`
+	GainVCPUe               float64            `json:"gainVCPUe"`
+	DefragmentationVCPUe    float64            `json:"defragmentationVCPUe"`
+	SavingsUSDPerHour       float64            `json:"savingsUSDPerHour"`
+	SavingsVCPUe            float64            `json:"savingsVCPUe"`
+	EvictionCostVCPUe       float64            `json:"evictionCostVCPUe"`
+	SourcePriceUSDPerHour   float64            `json:"sourcePriceUSDPerHour"`
+	NewNodePriceUSDPerHour  float64            `json:"newNodePriceUSDPerHour"`
+	StandbyPricesUSDPerHour map[string]float64 `json:"standbyPricesUSDPerHour"`
 }
 
-type sourceScore struct {
-	Node              string  `json:"node"`
-	NodePool          string  `json:"nodePool"`
-	CapacityType      string  `json:"capacityType"`
-	Price             float64 `json:"price"`
-	AllocatableCPU    float64 `json:"allocatableCPU"`
-	RequestedCPU      float64 `json:"requestedCPU"`
-	AllocatableMemory float64 `json:"allocatableMemoryGiB"`
-	RequestedMemory   float64 `json:"requestedMemoryGiB"`
-	Baseline          float64 `json:"baseline"`
-	UtilizationWeight float64 `json:"utilizationWeight"`
-	NormalizedPrice   float64 `json:"normalizedPrice"`
-	Slack             float64 `json:"slack"`
-	CostReason        string  `json:"costReason,omitempty"`
-	UtilizationReason string  `json:"utilizationReason,omitempty"`
+type moveScoreInputs struct {
+	// Freed holds the nodes the move empties; BroughtIntoUse its new node and the standby nodes it reactivates.
+	Freed                   []weightedCapacity
+	BroughtIntoUse          []weightedCapacity
+	SourcePriceUSDPerHour   float64
+	NewNodePriceUSDPerHour  float64
+	StandbyPricesUSDPerHour map[string]float64
+	EvictedMemoryGiB        float64
 }
 
-type capacityKey struct {
-	nodePool     string
-	capacityType string
+// The defragmentation term counts each node as Weight × CapacityVCPUe (ADR-0019).
+type weightedCapacity struct {
+	CapacityVCPUe float64
+	Weight        float64
 }
 
-type instanceTypesByNodePool map[string]map[string]*cloudprovider.InstanceType
-
-type scoreInputs struct {
-	pricePerCPUByCapacityKey    map[capacityKey]float64
-	utilizationWeightByNodePool map[string]float64
+type scoringInputs struct {
+	referencePriceUSDPerVCPUeHour float64
+	// A NodePool missing from defragmentationWeightByNodePool has the default weight.
+	defragmentationWeightByNodePool map[string]float64
 }
 
-func newScoreInputs(nodes state.StateNodes, instanceTypes instanceTypesByNodePool, candidates []*Candidate, recorder events.Recorder) scoreInputs {
-	priceByKey := map[capacityKey]float64{}
-	cpuByKey := map[capacityKey]float64{}
-	for _, n := range nodes {
-		if !n.Managed() || !n.Initialized() || n.MarkedForDeletion() || !n.Node.DeletionTimestamp.IsZero() || standby.HasStandbyTaint(n.Node) {
-			continue
-		}
-		key := capacityKeyOf(n)
-		priceByKey[key] += pscheduling.NodePrice(n, instanceTypes.instanceTypeOf(n))
-		cpuByKey[key] += cpuCores(n.Allocatable())
+// scoreMove reads the move's score inputs from the command and computeScore derives its score from them, so the formulas
+// can be tested with plain numbers.
+func scoreMove(cmd Command, inputs scoringInputs) moveScore {
+	moveInputs := moveScoreInputs{
+		StandbyPricesUSDPerHour: map[string]float64{},
+		NewNodePriceUSDPerHour:  cmd.ReplacementCost(),
+		BroughtIntoUse:          measureNewNodes(cmd, inputs),
 	}
-	inputs := scoreInputs{
-		pricePerCPUByCapacityKey:    map[capacityKey]float64{},
-		utilizationWeightByNodePool: map[string]float64{},
-	}
-	for key, cpu := range cpuByKey {
-		if cpu > 0 {
-			inputs.pricePerCPUByCapacityKey[key] = priceByKey[key] / cpu
-		}
-	}
-	for _, c := range candidates {
-		if _, ok := inputs.utilizationWeightByNodePool[c.NodePool.Name]; !ok {
-			inputs.utilizationWeightByNodePool[c.NodePool.Name] = utilizationWeight(c.NodePool, recorder)
-		}
-	}
-	return inputs
-}
-
-func (m instanceTypesByNodePool) instanceTypeOf(n *state.StateNode) *cloudprovider.InstanceType {
-	return m[n.Labels()[v1.NodePoolLabelKey]][n.Labels()[corev1.LabelInstanceTypeStable]]
-}
-
-func utilizationWeight(np *v1.NodePool, recorder events.Recorder) float64 {
-	raw, ok := np.Annotations[v1.UtilizationWeightAnnotationKey]
-	if !ok {
-		return defaultUtilizationWeight
-	}
-	weight, err := strconv.ParseFloat(raw, 64)
-	if err != nil || math.IsNaN(weight) || math.IsInf(weight, 0) || weight <= 0 {
-		recorder.Publish(events.Event{InvolvedObject: np, Type: corev1.EventTypeWarning, Reason: events.InvalidUtilizationWeight, Message: fmt.Sprintf("Invalid value %q for annotation %q; using %g", raw, v1.UtilizationWeightAnnotationKey, defaultUtilizationWeight), DedupeValues: []string{string(np.UID), v1.UtilizationWeightAnnotationKey, raw}, DedupeTimeout: 15 * time.Minute})
-		return defaultUtilizationWeight
-	}
-	return weight
-}
-
-// scoreMove reads the move's inputs from the command and computeScore derives the terms from them, so the formulas can be
-// tested with plain numbers.
-func scoreMove(cmd Command, inputs scoreInputs) moveScore {
-	standbyPrices := map[string]float64{}
 	for _, n := range cmd.Results.ExistingNodes {
 		if len(n.Pods) > 0 && standby.HasStandbyTaint(n.Node) {
-			standbyPrices[n.Name()] = n.Price
+			moveInputs.StandbyPricesUSDPerHour[n.Name()] = n.Price
+			moveInputs.BroughtIntoUse = append(moveInputs.BroughtIntoUse, inputs.weighCapacity(n.Labels()[v1.NodePoolLabelKey], n.Allocatable()))
 		}
 	}
-	var sources []sourceScore
 	for _, c := range cmd.Candidates {
-		key := capacityKeyOf(c.StateNode)
-		sources = append(sources, sourceScore{
-			Node:              c.Name(),
-			NodePool:          key.nodePool,
-			CapacityType:      key.capacityType,
-			Price:             c.Price,
-			AllocatableCPU:    cpuCores(c.Allocatable()),
-			RequestedCPU:      cpuCores(c.PodRequests()),
-			AllocatableMemory: memoryGiB(c.Allocatable()),
-			RequestedMemory:   memoryGiB(c.PodRequests()),
-			Baseline:          inputs.pricePerCPUByCapacityKey[key],
-			UtilizationWeight: inputs.utilizationWeightByNodePool[c.NodePool.Name],
-		})
+		moveInputs.SourcePriceUSDPerHour += c.Price
+		moveInputs.Freed = append(moveInputs.Freed, inputs.weighCapacity(c.NodePool.Name, c.Allocatable()))
+		moveInputs.EvictedMemoryGiB += memoryGiB(resources.RequestsForPods(c.reschedulablePods...))
 	}
-	return computeScore(cmd.ReplacementCost(), standbyPrices, sources)
+	return computeScore(moveInputs, inputs.referencePriceUSDPerVCPUeHour)
 }
 
-func computeScore(newNodePrice float64, standbyPrices map[string]float64, sources []sourceScore) moveScore {
+// measureNewNodes uses the instance type ReplacementCost prices.
+func measureNewNodes(cmd Command, inputs scoringInputs) []weightedCapacity {
+	if len(cmd.Replacements) == 0 {
+		return nil
+	}
+	return lo.FilterMap(cmd.Results.NewNodeClaims, func(n *pscheduling.NodeClaim, _ int) (weightedCapacity, bool) {
+		if len(n.InstanceTypeOptions) == 0 {
+			return weightedCapacity{}, false
+		}
+		return inputs.weighCapacity(n.NodePoolName, n.InstanceTypeOptions[0].Allocatable()), true
+	})
+}
+
+func (i scoringInputs) weighCapacity(nodePool string, resources corev1.ResourceList) weightedCapacity {
+	return weightedCapacity{CapacityVCPUe: capacityVCPUe(resources), Weight: i.defragmentationWeight(nodePool)}
+}
+
+func (i scoringInputs) defragmentationWeight(nodePool string) float64 {
+	return lo.ValueOr(i.defragmentationWeightByNodePool, nodePool, defaultDefragmentationScoreWeight)
+}
+
+func computeScore(inputs moveScoreInputs, referencePriceUSDPerVCPUeHour float64) moveScore {
 	score := moveScore{
-		SourcePrice:   lo.SumBy(sources, func(s sourceScore) float64 { return s.Price }),
-		NewNodePrice:  newNodePrice,
-		StandbyPrices: standbyPrices,
-		Sources:       sources,
+		DefragmentationVCPUe:    sumWeighted(inputs.Freed) - sumWeighted(inputs.BroughtIntoUse),
+		SourcePriceUSDPerHour:   inputs.SourcePriceUSDPerHour,
+		NewNodePriceUSDPerHour:  inputs.NewNodePriceUSDPerHour,
+		StandbyPricesUSDPerHour: inputs.StandbyPricesUSDPerHour,
+		EvictionCostVCPUe:       computeEvictionCost(inputs.EvictedMemoryGiB),
 	}
-	score.Savings = score.SourcePrice - newNodePrice - lo.Sum(lo.Values(standbyPrices))
-	if math.Abs(score.Savings) < savingsTolerance {
-		score.Savings = 0
+	score.SavingsUSDPerHour = inputs.SourcePriceUSDPerHour - inputs.NewNodePriceUSDPerHour - lo.Sum(lo.Values(inputs.StandbyPricesUSDPerHour))
+	if math.Abs(score.SavingsUSDPerHour) < savingsTolerance {
+		score.SavingsUSDPerHour = 0
 	}
-	var normalized float64
-	for i := range score.Sources {
-		s := &score.Sources[i]
-		switch {
-		case s.Baseline <= 0:
-			s.CostReason = "zero baseline"
-			score.CostReason = s.CostReason
-		case s.Price == 0:
-			s.CostReason = "zero price"
-		case s.AllocatableCPU <= 0:
-			s.CostReason = "zero allocatable CPU"
-		default:
-			s.NormalizedPrice = s.Price / (s.AllocatableCPU * s.Baseline)
-			normalized += s.NormalizedPrice
-		}
-		if s.AllocatableCPU <= 0 {
-			s.UtilizationReason = "zero allocatable CPU"
-		} else {
-			s.Slack = measureSlack(*s)
-			score.Utilization += s.UtilizationWeight * s.Slack
-		}
-	}
-	if score.SourcePrice <= 0 {
-		score.CostReason = "zero source price sum"
-	} else {
-		score.SavingsFraction = score.Savings / score.SourcePrice
-		if score.CostReason == "" {
-			score.Cost = score.SavingsFraction * normalized
-		}
-	}
-	score.Total = score.Cost + score.Utilization
+	score.SavingsVCPUe = score.SavingsUSDPerHour / referencePriceUSDPerVCPUeHour
+	score.GainVCPUe = score.DefragmentationVCPUe + score.SavingsVCPUe
+	score.Score = score.GainVCPUe / score.EvictionCostVCPUe
 	return score
 }
 
-func capacityKeyOf(n *state.StateNode) capacityKey {
-	return capacityKey{nodePool: n.Labels()[v1.NodePoolLabelKey], capacityType: n.Labels()[v1.CapacityTypeLabelKey]}
+func sumWeighted(nodes []weightedCapacity) float64 {
+	return lo.SumBy(nodes, func(n weightedCapacity) float64 { return n.Weight * n.CapacityVCPUe })
+}
+
+func computeEvictionCost(memoryGiB float64) float64 {
+	return math.Max(minEvictionCost, memoryGiB/memoryGiBPerVCPUe)
+}
+
+func capacityVCPUe(resources corev1.ResourceList) float64 {
+	return cpuCores(resources) + memoryGiB(resources)/memoryGiBPerVCPUe
 }
 
 func cpuCores(resources corev1.ResourceList) float64 {
@@ -209,17 +152,4 @@ func cpuCores(resources corev1.ResourceList) float64 {
 
 func memoryGiB(resources corev1.ResourceList) float64 {
 	return float64(resources.Memory().Value()) / (1 << 30)
-}
-
-func measureSlack(s sourceScore) float64 {
-	return 1 - math.Max(measureUsedFraction(s.RequestedCPU, s.AllocatableCPU), measureUsedFraction(s.RequestedMemory, s.AllocatableMemory))
-}
-
-// measureUsedFraction returns 0 when nothing is allocatable, so a node that does not report memory is measured by CPU
-// alone.
-func measureUsedFraction(requested, allocatable float64) float64 {
-	if allocatable <= 0 {
-		return 0
-	}
-	return math.Max(0, math.Min(requested/allocatable, 1))
 }

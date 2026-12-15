@@ -18,7 +18,6 @@ package disruption
 
 import (
 	"context"
-	"fmt"
 	"math/rand"
 	"runtime"
 	"slices"
@@ -35,6 +34,7 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/cxtracing"
 )
 
@@ -51,63 +51,23 @@ type move struct {
 	FailureMessage  string
 }
 
-type validationStatus int
-
-const (
-	// validationNotRun is for moves outside the kept moves, which only batch moves use.
-	validationNotRun validationStatus = iota
-	validationPassed
-	// validationFailed means validation errored, so there is no rescored score.
-	validationFailed
-	validationNoSavings
-	validationNonPositiveScore
-)
-
-func (m *move) validationRejected() bool {
-	return m.Validation != validationNotRun && m.Validation != validationPassed
-}
-
-func (m *move) validationText() string {
-	switch {
-	case !m.validationRejected():
-		return "passed"
-	case m.FailureMessage != "":
-		return fmt.Sprintf("failed: %s (%s)", m.validationFailureReason(), m.FailureMessage)
-	}
-	return "failed: " + m.validationFailureReason()
-}
-
-// failedValidation is a rejection by validation itself, not an error while simulating during it.
-func (m *move) failedValidation() bool {
-	return m.validationRejected() && m.FailureReason != validationErrorReason
-}
-
-func (m *move) validationFailureReason() string {
-	switch m.Validation {
-	case validationNoSavings:
-		return moveEvaluationNoSavings
-	case validationNonPositiveScore:
-		return moveEvaluationNonPositiveScore
-	}
-	return m.FailureReason
-}
-
 type consolidationComputer func(ctx context.Context, candidates ...*Candidate) (Command, error)
 
 // moveEvaluator scores moves with the inputs taken from the same snapshot as the computer simulating them.
 type moveEvaluator struct {
 	compute consolidationComputer
-	inputs  scoreInputs
+	inputs  scoringInputs
 }
 
 type searchStats struct {
-	Evaluated        int
-	Errors           int
-	NoOp             int
-	NoSavings        int
-	NonPositiveScore int
-	TimedOut         bool
-	PairsEvaluated   int
+	Evaluated      int
+	Errors         int
+	NoOp           int
+	NoGain         int
+	TimedOut       bool
+	PairsEvaluated int
+	// NoReferencePrice means the search did not run, because no reference price converts savings into vCPUe.
+	NoReferencePrice bool
 }
 
 type moveSearch struct {
@@ -177,10 +137,8 @@ func (s moveSearch) simulate(ctx context.Context, sources [][]*Candidate) ([]*mo
 			log.FromContext(ctx).Error(err, "failed computing score-based consolidation")
 		case moveEvaluationNoOp:
 			stats.NoOp++
-		case moveEvaluationNoSavings:
-			stats.NoSavings++
-		case moveEvaluationNonPositiveScore:
-			stats.NonPositiveScore++
+		case moveEvaluationNoGain:
+			stats.NoGain++
 		default:
 			return &move{Command: scored.Command, SearchScore: scored.Score}, true, nil
 		}
@@ -202,12 +160,19 @@ func (e moveEvaluator) evaluate(ctx context.Context, nodes []*Candidate) (*score
 	if err != nil {
 		return nil, err
 	}
-	if cmd.Decision() == NoOpDecision || len(cmd.Replacements) > 1 {
+	if cmd.Decision() == NoOpDecision || len(cmd.Replacements) > 1 || hasUnpricedNewNode(cmd) {
 		return nil, nil
 	}
 	score := scoreMove(cmd, e.inputs)
-	cmd.scoreSavings = &score.Savings
+	cmd.scoreSavings = &score.SavingsUSDPerHour
 	return &scoredCommand{Command: cmd, Score: score}, nil
+}
+
+// ReplacementCost counts a new node without a launchable offering as free, which would overstate the move's savings.
+func hasUnpricedNewNode(cmd Command) bool {
+	return len(cmd.Replacements) > 0 && lo.SomeBy(cmd.Results.NewNodeClaims, func(n *pscheduling.NodeClaim) bool {
+		return len(n.InstanceTypeOptions) == 0 || len(n.InstanceTypeOptions[0].Offerings.Launchable().Compatible(n.Requirements)) == 0
+	})
 }
 
 func classifyEvaluation(s *scoredCommand, err error) string {
@@ -220,14 +185,11 @@ func classifyEvaluation(s *scoredCommand, err error) string {
 	return s.Score.evaluationResult()
 }
 
-// evaluationResult is the rule for keeping a move, shared by the search and the rescore: a move is feasible only if it
-// saves money and scores above zero.
+// evaluationResult is the rule for keeping a move, shared by the search and the rescore: a move is feasible only if its
+// gain is positive.
 func (s moveScore) evaluationResult() string {
-	switch {
-	case s.Savings <= 0:
-		return moveEvaluationNoSavings
-	case s.Total <= 0:
-		return moveEvaluationNonPositiveScore
+	if s.GainVCPUe <= gainTolerance {
+		return moveEvaluationNoGain
 	}
 	return moveEvaluationFeasible
 }
@@ -237,7 +199,7 @@ func collectMovesByScore(valid <-chan rill.Try[*move]) []*move {
 	for a := range valid {
 		moves = append(moves, a.Value)
 	}
-	sort.SliceStable(moves, func(i, j int) bool { return moves[i].SearchScore.Total > moves[j].SearchScore.Total })
+	sort.SliceStable(moves, func(i, j int) bool { return moves[i].SearchScore.Score > moves[j].SearchScore.Score })
 	return moves
 }
 
@@ -245,8 +207,7 @@ func (s searchStats) addPairPhase(pairs searchStats) searchStats {
 	s.Evaluated += pairs.Evaluated
 	s.Errors += pairs.Errors
 	s.NoOp += pairs.NoOp
-	s.NoSavings += pairs.NoSavings
-	s.NonPositiveScore += pairs.NonPositiveScore
+	s.NoGain += pairs.NoGain
 	s.TimedOut = pairs.TimedOut
 	s.PairsEvaluated = pairs.Evaluated
 	return s
@@ -255,9 +216,4 @@ func (s searchStats) addPairPhase(pairs searchStats) searchStats {
 // A pair phase that sampled does not prevent marking.
 func (s searchStats) canMarkConsolidated(eligible int, blocked bool) bool {
 	return s.Evaluated-s.PairsEvaluated == eligible && !s.TimedOut && s.Errors == 0 && !blocked
-}
-
-// Pairs share nodes, so only single-node moves join a batch.
-func filterBatchable(feasible []*move) []*move {
-	return lo.Filter(feasible, func(e *move, _ int) bool { return e.kind() == moveKindSingle && len(e.Command.Replacements) == 0 })
 }

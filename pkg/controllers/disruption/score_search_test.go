@@ -20,7 +20,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
-	"strings"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -51,10 +51,23 @@ func TestSearchMovesRejectsUnprofitableAndMultipleReplacements(t *testing.T) {
 			cmd.Replacements = []*Replacement{{}, {}}
 		}
 		return cmd, nil
-	}, inputs: testScoreInputs(sources)}).simulate(context.Background(), sources)
-	if len(moves) != 1 || moves[0].SearchScore.Total != 4 || stats.Evaluated != 3 {
+	}, inputs: withoutCapacityOnFreeSources(sources)}).simulate(context.Background(), sources)
+	if len(moves) != 1 || moves[0].SearchScore.Score != 32 || stats.Evaluated != 3 {
 		t.Fatalf("got %v, stats %+v", moves, stats)
 	}
+}
+
+// withoutCapacityOnFreeSources gives every source one CPU, except a $0 source, which has no capacity and so frees nothing.
+func withoutCapacityOnFreeSources(sources [][]*Candidate) scoringInputs {
+	inputs := testScoringInputs(sources)
+	for _, nodes := range sources {
+		for _, c := range nodes {
+			if c.Price == 0 {
+				c.Node.Status.Allocatable = nil
+			}
+		}
+	}
+	return inputs
 }
 
 func TestSearchMovesPreservesSuccessOnSimulationError(t *testing.T) {
@@ -64,8 +77,8 @@ func TestSearchMovesPreservesSuccessOnSimulationError(t *testing.T) {
 			return Command{}, fmt.Errorf("simulation failed")
 		}
 		return Command{Candidates: c}, nil
-	}, inputs: testScoreInputs(sources)}).simulate(context.Background(), sources)
-	if len(moves) != 1 || moves[0].SearchScore.Total != 2 || stats.Errors != 1 || stats.Evaluated != 2 {
+	}, inputs: testScoringInputs(sources)}).simulate(context.Background(), sources)
+	if len(moves) != 1 || moves[0].SearchScore.Score != 16 || stats.Errors != 1 || stats.Evaluated != 2 {
 		t.Fatalf("got %v, stats %+v", moves, stats)
 	}
 }
@@ -79,7 +92,7 @@ func TestSearchMovesErrorPreventsConsolidatedState(t *testing.T) {
 	}
 }
 
-func TestSearchMovesFiltersMoveWhenStandbyCostExceedsSavings(t *testing.T) {
+func TestSearchMovesFiltersMoveWhenStandbyCostExceedsGain(t *testing.T) {
 	expensive := candidateWithPrice(t, 10)
 	cheap := candidateWithPrice(t, 5)
 	sources := [][]*Candidate{[]*Candidate{expensive}, []*Candidate{cheap}}
@@ -90,8 +103,8 @@ func TestSearchMovesFiltersMoveWhenStandbyCostExceedsSavings(t *testing.T) {
 			return cmd, nil
 		}
 		return Command{Candidates: c}, nil
-	}, inputs: testScoreInputs(sources)}).simulate(context.Background(), sources)
-	if len(moves) != 1 || moves[0].SearchScore.Total != 6 || stats.NoSavings != 1 {
+	}, inputs: testScoringInputs(sources)}).simulate(context.Background(), sources)
+	if len(moves) != 1 || moves[0].SearchScore.Score != 48 || stats.NoGain != 1 {
 		t.Fatalf("got %v, stats %+v", moves, stats)
 	}
 }
@@ -106,58 +119,14 @@ func standbyReactivationResults(standbyName string, price float64) []*pschedulin
 	return []*pscheduling.ExistingNode{{StateNode: sn, Pods: []*corev1.Pod{{}}, Price: price}}
 }
 
-func TestSearchMovesRejectsPositiveSavingsWithZeroScore(t *testing.T) {
-	candidate := candidateWithPrice(t, 1)
-	sources := [][]*Candidate{[]*Candidate{candidate}}
-	inputs := testScoreInputs(sources)
-	candidate.Node.Status.Allocatable = nil
-	moves, stats := newTestSearch(moveEvaluator{compute: func(_ context.Context, c ...*Candidate) (Command, error) {
-		return Command{Candidates: c}, nil
-	}, inputs: inputs}).simulate(context.Background(), sources)
-	if len(moves) != 0 || stats.NonPositiveScore != 1 || stats.NoSavings != 0 {
-		t.Fatalf("kept %d moves, stats %+v, want none counted as non-positive score", len(moves), stats)
-	}
-}
-
-func TestInvalidUtilizationWeightWarnsOnce(t *testing.T) {
-	fakeRecorder := record.NewFakeRecorder(10)
-	recorder := events.NewRecorder(fakeRecorder)
-	pool := &v1.NodePool{ObjectMeta: metav1.ObjectMeta{Name: "pool", UID: "pool", Annotations: map[string]string{v1.UtilizationWeightAnnotationKey: "NaN"}}}
-	candidate := candidateWithPrice(t, 1)
-	candidate.NodePool = pool
-	candidate.NodeClaim = &v1.NodeClaim{}
-	candidate.Node.Labels[v1.NodePoolLabelKey] = pool.Name
-	candidate.Node.Labels[v1.NodeInitializedLabelKey] = "true"
-	candidate.Node.Labels[v1.NodeRegisteredLabelKey] = "true"
-	candidate.Node.Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
-	instanceTypes := instanceTypesByNodePool{pool.Name: {candidate.instanceType.Name: candidate.instanceType}}
-	sources := [][]*Candidate{[]*Candidate{candidate}}
-	for range 2 {
-		inputs := newScoreInputs(state.StateNodes{candidate.StateNode}, instanceTypes, []*Candidate{candidate}, recorder)
-		moves, _ := newTestSearch(moveEvaluator{compute: func(_ context.Context, c ...*Candidate) (Command, error) {
-			return Command{Candidates: c}, nil
-		}, inputs: inputs}).simulate(context.Background(), sources)
-		if len(moves) != 1 || moves[0].SearchScore.Total != 1+defaultUtilizationWeight {
-			t.Fatalf("evaluations = %+v, want score %g using default weight", moves, 1+defaultUtilizationWeight)
-		}
-	}
-
-	warnings := collectFakeRecorderEvents(fakeRecorder)
-	if len(warnings) != 1 || !strings.Contains(warnings[0], "Warning InvalidUtilizationWeight") {
-		t.Fatalf("events = %v, want one invalid-weight warning", warnings)
-	}
-}
-
 func TestSearchMovesCountsEvaluationResults(t *testing.T) {
 	sources := [][]*Candidate{
 		[]*Candidate{candidateWithPrice(t, 1)},
 		[]*Candidate{candidateWithPrice(t, 2)},
 		[]*Candidate{candidateWithPrice(t, 3)},
 		[]*Candidate{candidateWithPrice(t, 4)},
-		[]*Candidate{candidateWithPrice(t, 5)},
 	}
-	inputs := testScoreInputs(sources)
-	sources[3][0].Node.Status.Allocatable = nil
+	inputs := testScoringInputs(sources)
 	before := moveEvaluationCounts(t)
 
 	newTestSearch(moveEvaluator{compute: func(_ context.Context, c ...*Candidate) (Command, error) {
@@ -165,6 +134,7 @@ func TestSearchMovesCountsEvaluationResults(t *testing.T) {
 		case 1:
 			return Command{}, nil
 		case 2:
+			// The standby node costs $1/h more than the source, which cancels the source's freed CPU.
 			return Command{Candidates: c, Results: pscheduling.Results{ExistingNodes: standbyReactivationResults("standby-a", 3)}}, nil
 		case 3:
 			return Command{}, fmt.Errorf("simulation failed")
@@ -173,11 +143,39 @@ func TestSearchMovesCountsEvaluationResults(t *testing.T) {
 	}, inputs: inputs}).simulate(context.Background(), sources)
 
 	got := moveEvaluationCounts(t)
-	for result, want := range map[string]float64{"feasible": 1, "no_op": 1, "no_savings": 1, "non_positive_score": 1, "error": 1} {
+	for result, want := range map[string]float64{"feasible": 1, "no_op": 1, "no_gain": 1, "error": 1} {
 		if delta := got[result] - before[result]; delta != want {
 			t.Errorf("%s evaluations = %v, want %v", result, delta, want)
 		}
 	}
+}
+
+func TestSearch_nearlyEmptyReservedNodeOutranksFullOnDemandNodeThatGainsMore(t *testing.T) {
+	reserved := namedCandidate(t, "reserved", 4e-7)
+	onDemand := namedCandidate(t, "on-demand", 1)
+	withPodsRequestingMemory(reserved, "1Gi")
+	withPodsRequestingMemory(onDemand, "30Gi")
+	sources := [][]*Candidate{{onDemand}, {reserved}}
+	for _, c := range []*Candidate{reserved, onDemand} {
+		c.Node.Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}
+	}
+
+	moves, _ := newTestSearch(moveEvaluator{compute: func(_ context.Context, c ...*Candidate) (Command, error) {
+		return Command{Candidates: c}, nil
+	}, inputs: scoringInputs{referencePriceUSDPerVCPUeHour: 0.1}}).simulate(context.Background(), sources)
+
+	// At the default weight of 0.4, the reserved node gains 0.4 × 4 = 1.6 vCPUe for 1 GiB, a score of 12.8. The on-demand
+	// node gains 1.6 + $1/h ÷ $0.1 = 11.6 vCPUe for 30 GiB, 3.75 vCPUe, a score of 3.09.
+	got := lo.Map(moves, func(m *move, _ int) string { return m.Command.Candidates[0].Name() })
+	if !slices.Equal(got, []string{"reserved", "on-demand"}) {
+		t.Fatalf("moves in order %v, want the reserved node first", got)
+	}
+}
+
+func withPodsRequestingMemory(c *Candidate, memory string) {
+	c.reschedulablePods = []*corev1.Pod{{Spec: corev1.PodSpec{Containers: []corev1.Container{{Resources: corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse(memory)},
+	}}}}}}
 }
 
 func moveEvaluationCounts(t *testing.T) map[string]float64 {
@@ -201,19 +199,20 @@ func TestSearch_skipsPairsWhenASingleNodeMoveIsFeasible(t *testing.T) {
 	}
 }
 
-func TestSearch_triesPairsWhenSingleNodeMovesSaveMoneyButNoneScoresAboveZero(t *testing.T) {
+func TestSearch_triesPairsWhenNoSingleNodeMoveHasPositiveGain(t *testing.T) {
 	candidates, inputs := pairTestCandidates(t, 2)
 	for _, c := range candidates {
-		// Without allocatable CPU every term is 0, so a move saves money but scores 0.
+		// Without capacity or price, a move frees and saves nothing.
 		c.Node.Status.Allocatable = nil
+		c.Price = 0
 	}
 
 	_, stats, pairsComputed := runSearchWith(candidates, inputs, func(_ context.Context, c ...*Candidate) (Command, error) {
 		return Command{Candidates: c}, nil
 	}, budgetsForAll(candidates))
 
-	if stats.NonPositiveScore != 3 || pairsComputed != 1 || stats.PairsEvaluated != 1 {
-		t.Fatalf("simulated %d pairs, stats %+v, want the one pair tried after two non-positive single-node moves, and non-positive too", pairsComputed, stats)
+	if stats.NoGain != 3 || pairsComputed != 1 || stats.PairsEvaluated != 1 {
+		t.Fatalf("simulated %d pairs, stats %+v, want the one pair tried after two single-node moves without gain, and without gain too", pairsComputed, stats)
 	}
 }
 
@@ -269,7 +268,7 @@ func TestSearch_sampledPairPhaseThatFindsNothingMarksTheClusterConsolidated(t *t
 func TestChooseMove_pairRescoredOntoNoNewNodeRunsAsPair(t *testing.T) {
 	pair := keptPair(t)
 
-	chosen := chooseMove(moveEvaluator{compute: pairsOnto(0), inputs: testScoreInputs(sourcesOf([]*move{pair}))}, events.NewRecorder(record.NewFakeRecorder(10)), []*move{pair}, nil)
+	chosen := chooseMove(moveEvaluator{compute: pairsOnto(0), inputs: testScoringInputs(sourcesOf([]*move{pair}))}, events.NewRecorder(record.NewFakeRecorder(10)), []*move{pair}, nil)
 
 	if chosen.Move != pair || chosen.Kind != moveKindPair || len(chosen.Command.Replacements) != 0 {
 		t.Fatalf("chose %+v, want the pair as kind pair on no new node", chosen)
@@ -279,7 +278,7 @@ func TestChooseMove_pairRescoredOntoNoNewNodeRunsAsPair(t *testing.T) {
 func TestChooseMove_pairRescoredOntoTwoNewNodesFailsWithScheduling(t *testing.T) {
 	pair := keptPair(t)
 
-	chosen := chooseMove(moveEvaluator{compute: pairsOnto(2), inputs: testScoreInputs(sourcesOf([]*move{pair}))}, events.NewRecorder(record.NewFakeRecorder(10)), []*move{pair}, nil)
+	chosen := chooseMove(moveEvaluator{compute: pairsOnto(2), inputs: testScoringInputs(sourcesOf([]*move{pair}))}, events.NewRecorder(record.NewFakeRecorder(10)), []*move{pair}, nil)
 
 	if chosen.Move != nil || pair.validationFailureReason() != "scheduling" {
 		t.Fatalf("chose %+v, validation failure %q, want no move and scheduling", chosen, pair.validationFailureReason())
@@ -289,7 +288,7 @@ func TestChooseMove_pairRescoredOntoTwoNewNodesFailsWithScheduling(t *testing.T)
 func keptPair(t *testing.T) *move {
 	t.Helper()
 	candidates, _ := pairTestCandidates(t, 2)
-	return &move{Command: Command{Candidates: candidates, Replacements: make([]*Replacement, 1)}, SearchScore: moveScore{Total: 2}}
+	return &move{Command: Command{Candidates: candidates, Replacements: make([]*Replacement, 1)}, SearchScore: moveScore{Score: 2}}
 }
 
 // pairsOnto makes every single-node move a no-op and every pair land on newNodes new nodes.
@@ -303,7 +302,7 @@ func pairsOnto(newNodes int) consolidationComputer {
 }
 
 // The i-th candidate is in pools[i], or all share one pool when no pools are given.
-func pairTestCandidates(t *testing.T, n int, pools ...string) ([]*Candidate, scoreInputs) {
+func pairTestCandidates(t *testing.T, n int, pools ...string) ([]*Candidate, scoringInputs) {
 	t.Helper()
 	candidates := make([]*Candidate, n)
 	singles := make([][]*Candidate, n)
@@ -314,7 +313,7 @@ func pairTestCandidates(t *testing.T, n int, pools ...string) ([]*Candidate, sco
 		}
 		singles[i] = []*Candidate{candidates[i]}
 	}
-	return candidates, testScoreInputs(singles)
+	return candidates, testScoringInputs(singles)
 }
 
 func budgetsForAll(candidates []*Candidate) map[string]int {
@@ -322,7 +321,7 @@ func budgetsForAll(candidates []*Candidate) map[string]int {
 }
 
 // runSearchWith runs the search with every move simulated by compute and returns how many pairs were simulated.
-func runSearchWith(candidates []*Candidate, inputs scoreInputs, compute consolidationComputer, budgets map[string]int) ([]*move, searchStats, int) {
+func runSearchWith(candidates []*Candidate, inputs scoringInputs, compute consolidationComputer, budgets map[string]int) ([]*move, searchStats, int) {
 	var pairsComputed atomic.Int32
 	counting := func(ctx context.Context, c ...*Candidate) (Command, error) {
 		if len(c) == 2 {

@@ -188,6 +188,17 @@ func InvalidDuration(nodePool *v1.NodePool, annotation, raw, fallback, reason st
 	}
 }
 
+func InvalidNumber(nodePool *v1.NodePool, annotation, raw, fallback, reason string) events.Event {
+	return events.Event{
+		InvolvedObject: nodePool,
+		Type:           corev1.EventTypeWarning,
+		Reason:         reason,
+		Message:        fmt.Sprintf("Invalid number %q for annotation %q; using %s", raw, annotation, fallback),
+		DedupeValues:   []string{string(nodePool.UID), annotation, raw},
+		DedupeTimeout:  time.Minute * 15,
+	}
+}
+
 func NodePoolBlocked(nodePool *v1.NodePool) events.Event {
 	return events.Event{
 		InvolvedObject: nodePool,

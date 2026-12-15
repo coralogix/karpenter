@@ -24,6 +24,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	"sigs.k8s.io/karpenter/pkg/cloudprovider"
+	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 )
@@ -41,6 +43,22 @@ var _ = Describe("Score-based savings selection", func() {
 		expectNodeWithoutStandbyTaint(otherNode)
 	})
 })
+
+var _ = Describe("Score-based consolidation without a reference price", func() {
+	It("starts no move", func() {
+		givenEvacuationSource()
+
+		ExpectSingletonReconciled((&options.CoralogixOptions{}).ToContext(ctx), disruptionController)
+
+		Expect(queue.GetCommands()).To(BeEmpty())
+	})
+})
+
+// useReferenceInstanceType makes it the reference instance type for the rest of the spec. The suite sets one from its
+// default instance types, so a spec that replaces them sets its own.
+func useReferenceInstanceType(it *cloudprovider.InstanceType) {
+	ctx = (&options.CoralogixOptions{ScoreBasedConsolidationReferenceInstanceType: it.Name}).ToContext(ctx)
+}
 
 func givenTwoEvacuationSources() (*v1.NodeClaim, *corev1.Node, *corev1.Node) {
 	GinkgoHelper()

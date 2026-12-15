@@ -1,6 +1,6 @@
 # Score-based consolidation
 
-This fork adds an alternate consolidation disruption method for NodePools that opt in via annotation. It simulates single-node moves, merges pairs of nodes onto one new node when no single-node move helps, grows batch moves that empty several nodes at once, and ranks moves by a score combining normalized cost savings and unused CPU or memory. Empty nodes are not deleted right away; they go on **standby** and are reclaimed later.
+This fork adds an alternate consolidation disruption method for NodePools that opt in via annotation. It simulates single-node moves, merges pairs of nodes onto one new node when no single-node move helps, grows batch moves that empty several nodes at once, and ranks moves by how much they improve the cluster per unit of memory they evict. Empty nodes are not deleted right away; they go on **standby** and are reclaimed later.
 
 ## NodePool configuration
 
@@ -20,7 +20,7 @@ spec:
 | Annotation | Meaning |
 |------------|---------|
 | `karpenter.coralogix.net/score-based-consolidation` | Opts the NodePool in (presence is enough; value is ignored). |
-| `karpenter.coralogix.net/utilization-weight` | How much an underutilized node counts in the score. Default **0.25**; anything other than a positive number falls back to the default and raises an event on the NodePool. |
+| `karpenter.coralogix.net/defragmentation-score-weight` | How much the NodePool's capacity counts in a move's [defragmentation term](#score), as a plain number such as `0.1`. Default **0.4**. `0` is valid: the NodePool's capacity then counts for nothing. An invalid value, such as a negative number or a percentage, uses the default and raises a Warning event on the NodePool. |
 | `karpenter.coralogix.net/reclamation-delay` | How long a node stays on standby before it may be deleted, with or without capacity decay. Default **15s**. |
 | `karpenter.coralogix.net/new-pod-protection` | How long after a pod is scheduled onto a node that node may not be evacuated. Default **0s**, no protection; an invalid value also means no protection and raises an event on the NodePool. See [new-pod protection](#new-pod-protection). |
 | `karpenter.coralogix.net/evacuation-timeout` | How long an evacuation may run before it is abandoned. Default **5m**. A move with a new node whose sources span NodePools uses the longest; a move without a new node gives each source its own NodePool's timeout. |
@@ -32,6 +32,16 @@ spec:
 The durations are Go durations. `0s` is taken literally; empty, malformed, or negative values fall back to the default and raise a Warning event on the NodePool. An invalid half-life turns capacity decay off, and an invalid insufficient-capacity half-life falls back to the normal half-life.
 
 Optional [disruption pacing](disruption-pacing.md) annotations apply as well.
+
+`karpenter.coralogix.net/utilization-weight` no longer has any effect. A NodePool that still sets it raises no event.
+
+## Controller configuration
+
+| Flag | Environment variable | Meaning |
+|------|----------------------|---------|
+| `--score-based-consolidation-reference-instance-type` | `SCORE_BASED_CONSOLIDATION_REFERENCE_INSTANCE_TYPE` | The [reference instance type](#score), such as `c7g.12xlarge`. No default. |
+
+The reference instance type is set once for the cluster, so moves in every NodePool are valued the same way. Its price is its cheapest on-demand offering among the instance types the cloud provider offers to score-based NodePools. If it is unset or has no on-demand price there, score-based consolidation makes no move: each pass that has candidates logs an error and reports reason `no_reference_price`. Other disruption methods are not affected.
 
 ## How it works
 
@@ -75,11 +85,11 @@ A standby node counts as existing capacity for provisioning and disruption. If a
 
 On `WhenEmptyOrUnderutilized` pools, the method picks the move with the highest score and evacuates its source nodes: they are tainted, their workloads are evicted (respecting PodDisruptionBudgets, after any replacement is ready), and each is left on standby with its NodeClaim intact until it is reactivated or reclaimed. Evacuation uses `Underutilized` budgets and pacing, which counts one node per source. A move without a new node runs as one command per source, so each source ends on its own: as soon as it is empty it goes on standby, stops counting against its NodePool's budget, and can be reactivated or reclaimed. If it is not empty within its own NodePool's `evacuation-timeout`, counted from the start of the move, its evacuation is abandoned and it takes pods again. A move with a new node is one command: its sources drain at the same time once the new node is ready, and each goes on standby as soon as it is empty. If they are not all empty within `evacuation-timeout`, the command is abandoned: sources already on standby stay there, and the rest take pods again. The abandonment is logged as `failed terminating nodes while executing a disruption command` with the timeout and what each unfinished source's last pass reported: normally its node and the pods it was waiting on (system-critical pods are listed only once ordinary pods are gone), otherwise the error that stopped that pass.
 
-Moves needing more than one new node are rejected. Each searched pass logs its decision, including why no move was chosen and how the chosen move's score was computed. The log counts kept moves rejected by validation by reason (`validationFailures`) and shows up to three kept moves besides the chosen one (`alternatives`, or `rejectedMoves` when none was chosen), each with its validation result and the validation error, such as which source node is no longer a candidate. It also counts the candidates that `Underutilized` budgets, pacing and new-pod protection removed before the search (`candidatesBlockedByDisruptionBudget`, `candidatesBlockedByDisruptionPacing`, `candidatesBlockedByNewPodProtection`). When the search finishes without error, timeout or kept move after any of them removed a candidate, the reason is `blocked_by_budget` if a budget removed one, otherwise `held_by_pacing` if pacing removed one, otherwise `held_by_new_pod_protection`. It also shows each score-based NodePool's [waste](#waste) (`nodePoolWasteVCPUe`).
+Moves needing more than one new node are rejected. Each searched pass logs its decision, including why no move was chosen and how the chosen move's score was computed. The log counts kept moves rejected by validation by reason (`validationFailures`) and shows up to three kept moves besides the chosen one (`alternatives`, or `rejectedMoves` when none was chosen), each with its validation result and the validation error, such as which source node is no longer a candidate. It also counts the candidates that `Underutilized` budgets, pacing and new-pod protection removed before the search (`candidatesBlockedByDisruptionBudget`, `candidatesBlockedByDisruptionPacing`, `candidatesBlockedByNewPodProtection`). When the search finishes without error, timeout or kept move after any of them removed a candidate, the reason is `blocked_by_budget` if a budget removed one, otherwise `held_by_pacing` if pacing removed one, otherwise `held_by_new_pod_protection`. It also shows each score-based NodePool's [waste](#waste) (`nodePoolWasteVCPUe`) and [defragmentation score weight](#score) (`nodePoolDefragmentationScoreWeights`). Each logged move lists its `sources`, its `newNode` and its `reactivatedStandbyNodes`, each with its NodePool, price and unweighted capacity in vCPUe (`capacityVCPUe`); each node's capacity times its NodePool's weight, added for sources and subtracted for the others, gives the move's `defragmentationVCPUe`. Each logged move's `score` object shows its `score`, its gain (`gainVCPUe`) and the two terms it is made of (the defragmentation term as `defragmentationVCPUe`, and the bill saving as `savingsUSDPerHour` and `savingsVCPUe`), its eviction cost (`evictionCostVCPUe`), and the prices behind the saving (`sourcePriceUSDPerHour`, `newNodePriceUSDPerHour`, `standbyPricesUSDPerHour`). When no move has positive gain, the reason is `no_gain_move`.
 
-When no single-node move saves money and scores above zero, and the search's 15-second deadline has not passed, the method tries **pair moves**: two source nodes whose pods fit together on at most one new node, such as two half-full nodes that cannot move anywhere cheaper alone. A pair is tried only if it fits each source pool's `Underutilized` budget and [disruption pacing](disruption-pacing.md). When more than 256 pairs qualify, 256 are sampled, favouring nodes with low CPU or memory use, measured as in the score's utilization term below, so each pass tries a different sample. Half of the 256 go to pairs from one NodePool, because pods already running on a pool are likelier to fit on one replacement together than pods split across pools for a reason; when either kind has fewer pairs than its half, the other kind gets the rest. A pair moves like any other move: any new node launches first, then both sources drain and go on standby.
+When no single-node move has positive gain, and the search's 15-second deadline has not passed, the method tries **pair moves**: two source nodes whose pods fit together on at most one new node, such as two half-full nodes that cannot move anywhere cheaper alone. A pair is tried only if it fits each source pool's `Underutilized` budget and [disruption pacing](disruption-pacing.md). When more than 256 pairs qualify, 256 are sampled, favouring nodes with low CPU or memory use, whichever of the two is more used, so each pass tries a different sample. Half of the 256 go to pairs from one NodePool, because pods already running on a pool are likelier to fit on one replacement together than pods split across pools for a reason; when either kind has fewer pairs than its half, the other kind gets the rest. A pair moves like any other move: any new node launches first, then both sources drain and go on standby.
 
-After the 15-second validation delay, the method re-simulates its ten best moves on a fresh view of the cluster. It then grows **batch moves** from the three best of those that need no new node: other single-node moves that need no new node are added one at a time, and an addition is kept only if the whole batch still fits on existing or standby nodes, saves money, and scores higher than before. A batch never exceeds a source pool's `Underutilized` budget or the [disruption pacing](disruption-pacing.md) per-batch cap, and each starting move gets at most 32 joint simulations. The method runs the highest-scoring of the re-simulated moves and the grown batches.
+After the 15-second validation delay, the method re-simulates its ten best moves on a fresh view of the cluster. It chooses the highest-scoring of them. If the chosen move needs no new node, it is grown into a **batch move**, which runs instead: other single-node moves that need no new node are added one at a time, best score first, and an addition is kept only if the whole batch still fits on existing or standby nodes and its gain is higher than before. A batch never exceeds a source pool's `Underutilized` budget or the [disruption pacing](disruption-pacing.md) per-batch cap, and growth runs at most 32 joint simulations.
 
 #### New-pod protection
 
@@ -87,10 +97,39 @@ A node is not evacuated while any of its pods was scheduled onto it less than `n
 
 ### Score
 
-Each move's **savings** are the source nodes' hourly prices minus the estimated price of any new node and of standby nodes that would be reactivated. A move is chosen only if both its savings and its score are positive. The score is the sum of two terms:
+A move is worth making when it leaves the cluster with less capacity holding pods, or with a smaller bill, and it costs the memory contents of the pods it evicts. Both are measured in **vCPUe**, one unit for CPU and memory: 1 vCPU or 8 GiB of memory. A node's capacity in vCPUe is its allocatable CPU in cores plus its allocatable memory in GiB divided by 8.
 
-- **Cost**: each source's price per CPU, relative to the average of its NodePool and capacity type, scaled by the fraction of the sources' price the move saves. Comparing within a capacity type stops cheap Spot nodes from always losing to on-demand ones.
-- **Utilization**: each source's unused fraction of CPU or memory, whichever is more used, multiplied by `utilization-weight`. A node with most of its memory requested scores low here even when its CPU is idle.
+- **Gain**: the move's defragmentation term plus its bill saving.
+  - The **defragmentation term** values packing pods onto fewer nodes: the capacity of the nodes the move empties, minus the capacity of any new node and of the standby nodes it would reactivate.
+    Each node's capacity counts at its own NodePool's **defragmentation score weight**, set with `defragmentation-score-weight`; a new node uses the weight of the NodePool it would launch in.
+    The new node's capacity is that of the instance type its price was estimated from.
+  - The **bill saving** is the source nodes' hourly prices minus the estimated price of any new node and of the standby nodes it would reactivate.
+    It is converted into vCPUe at the reference instance type's on-demand price per vCPUe, set with the [controller option](#controller-configuration).
+
+  As a formula, gain = Σ weight × capacity of emptied nodes − Σ weight × capacity of nodes brought into use + bill saving ÷ reference price.
+- **Eviction cost**: the memory requests of the pods the move evicts from its sources, divided by 8 GiB.
+  DaemonSet pods are not evicted and don't count.
+  A move costs at least 0.125 vCPUe, the cost of 1 GiB, so a move whose pods request no memory still has a finite score.
+- **Score**: gain divided by eviction cost.
+
+A move is chosen only if its gain is positive. Moves are ranked by score, in the search, in validation and in the final choice.
+
+The weight says how much a vCPUe of the NodePool's capacity is worth next to a vCPUe-hour bought at the reference price.
+At the default 0.4, a freed node is worth about what spot capacity costs, since pending pods that would otherwise need a new node usually refill it.
+A move is charged for capacity it brings into use at the same weight it is credited for emptying it, so moving pods off a node and back again never gains twice.
+
+Karpenter prices reserved capacity at almost nothing, so emptying a reserved node gains only its weighted capacity.
+Emptying a nearly idle reserved node into gaps on other nodes has positive gain, while moving a full reserved node's pods onto an empty standby node of the same NodePool gains nothing and never runs.
+Removing a paid node gains both its weighted capacity and its price.
+A move may raise the bill when its defragmentation term is larger than the extra cost at the reference price.
+Freeing a reserved node counts only its weighted capacity, so with a low weight on the reserved NodePool, a move that raises the bill to free a reserved node, such as a reserved node and a spot node merged onto one new larger spot node, usually no longer has positive gain.
+
+For example, with c7g.12xlarge as the reference type (48 vCPU and 96 GiB, about 60 vCPUe, at $1.80/h), a vCPUe costs about $0.03/h.
+The reference capacity is what the cloud provider reports for the type, which on AWS is a little below the nominal memory.
+Moving an on-demand node of 48 vCPUe, priced $1.44/h, in a NodePool with weight 0.4, onto a reserved standby node of 72 vCPUe in a NodePool with weight 0.1, gains 0.4 × 48 − 0.1 × 72 + 1.44 ÷ 0.03 = 19.2 − 7.2 + 48 = 60 vCPUe.
+If its pods request 64 GiB, its eviction cost is 8 and its score 7.5.
+At the default weight on the reserved NodePool, the same move gains 19.2 − 28.8 + 48 = 38.4: a third of the standby node stays empty, and that is charged against the move.
+A low weight on a reserved NodePool makes occupying its standby nodes cheap, so moving paid nodes onto reserved capacity wins over reshuffling reserved nodes, which saves nothing.
 
 ### Waste
 
@@ -98,7 +137,7 @@ A NodePool's **waste** is the idle capacity on its nodes that better packing cou
 
 A node can be removed only when both its CPU and its memory fit elsewhere, so the resource with less idle room limits what consolidation can free. Waste therefore takes the share of the NodePool's CPU that is idle and the share of its memory that is idle, and counts only the smaller one. Idle amounts and capacity are summed over the counted nodes before the shares are taken. Idle memory on a NodePool whose CPU is full, or the reverse, is not waste: no move can recover it.
 
-Waste is measured in **vCPUe**, one unit for CPU and memory: 1 vCPU or 8 GiB of memory. As a formula, waste = capacity × min(idle cores ÷ allocatable cores, idle memory ÷ allocatable memory), where capacity is the allocatable cores plus the allocatable memory in GiB divided by 8. For example, a node with 16 cores and 64 GiB (24 vCPUe), whose pods (DaemonSets included) request 14 cores and 24 GiB, has 12.5% of its CPU and 62.5% of its memory idle. It wastes 12.5% × 24 = 3 vCPUe, not the 2 + 5 = 7 the idle amounts add up to. A NodePool with no counted nodes wastes 0.
+Waste is measured in [vCPUe](#score). As a formula, waste = capacity × min(idle cores ÷ allocatable cores, idle memory ÷ allocatable memory), where capacity is the allocatable cores plus the allocatable memory in GiB divided by 8. For example, a node with 16 cores and 64 GiB (24 vCPUe), whose pods (DaemonSets included) request 14 cores and 24 GiB, has 12.5% of its CPU and 62.5% of its memory idle. It wastes 12.5% × 24 = 3 vCPUe, not the 2 + 5 = 7 the idle amounts add up to. A NodePool with no counted nodes wastes 0.
 
 Waste is reported for now and does not change any decision.
 
@@ -107,14 +146,14 @@ Waste is reported for now and does not change any decision.
 | Event | On | When |
 |-------|----|------|
 | `ConsolidationCandidate` | Nodes and NodeClaims | The node is a source of the chosen move, after validation; for a batch or pair move, every source. Moves simulated during the search or batch growth raise no candidate events. |
-| `ConsolidationRejected` | Nodes and NodeClaims | The node is a source of a kept move that failed validation. The message gives the reason, such as `scheduling`, `budget`, `pacing` or `no_savings`. |
+| `ConsolidationRejected` | Nodes and NodeClaims | The node is a source of a kept move that failed validation. The message gives the reason, such as `scheduling`, `budget`, `pacing` or `no_gain`. |
 | `Unconsolidatable` | Nodes and NodeClaims | Unchanged from upstream: simulation found the node cannot be consolidated. |
 | `DisruptionBlocked` | NodePool | The pool's `Underutilized` budget is used up by disruptions already in progress, such as running evacuations. A budget that allows no disruptions at all raises upstream's budget event instead. |
 | `DisruptionBlocked` | NodePool | [Disruption pacing](disruption-pacing.md) holds back all of the pool's candidates. |
 
 `DisruptionBlocked` events are deduplicated for one minute.
 
-The savings in `ConsolidationCandidate` and `ConsolidationRejected` messages are the move's savings as defined above, including reactivated standby nodes. So are the savings in the `disrupting node(s)` log of a move with a new node. A move without a new node writes one `disrupting node(s)` line per source instead, each with that source's share of the move's savings in proportion to its price, so the shares add up to the move's savings. The `disrupting node(s)` log of standby marking shows no savings, since marking removes no node.
+The savings in `ConsolidationCandidate` and `ConsolidationRejected` messages are the move's bill saving as defined above, including reactivated standby nodes. So are the savings in the `disrupting node(s)` log of a move with a new node. A move without a new node writes one `disrupting node(s)` line per source instead, each with that source's share of the move's savings in proportion to its price, so the shares add up to the move's savings. The `disrupting node(s)` log of standby marking shows no savings, since marking removes no node.
 
 ## Metrics
 
@@ -134,7 +173,7 @@ Evacuation counts its evictions in the upstream pod metrics that termination use
 
 The fork adds:
 
-- `karpenter_voluntary_disruption_score_based_move_evaluations_total{result}`: moves simulated by the search and by batch growth. `result` is `feasible` (saves money and scores above 0), `no_op` (nothing to do, or needs more than one new node), `no_savings`, `non_positive_score`, or `error`. A batch growth addition that validation rejects is not counted.
+- `karpenter_voluntary_disruption_score_based_move_evaluations_total{result}`: moves simulated by the search and by batch growth. `result` is `feasible` (positive gain), `no_op` (nothing to do, needs more than one new node, or needs a new node whose instance type has no launchable offering to price it by), `no_gain`, or `error`. A batch growth addition that validation rejects is not counted.
 - `karpenter_voluntary_disruption_score_based_moves_selected_total{kind}`: chosen moves. `kind` is `single`, `batch`, or `pair`.
 - `karpenter_nodeclaims_evacuated_total{nodepool, capacity_type}`: sources put on standby by an evacuation, once each. Evacuations delete nothing, so they never appear in `karpenter_nodeclaims_disrupted_total`.
 - `karpenter_voluntary_disruption_evacuation_duration_seconds{outcome}`: time from the start of an evacuation until it ends. For a move without a new node, each source is its own observation. `outcome` is `succeeded` when every source is on standby, or `failed` on timeout or another failure, even if some sources already reached standby.
@@ -156,7 +195,7 @@ Each score-based pass has one `karpenter.disruption.score_based_consolidation` s
 - `.search`: building the simulator and the search. It has no children when no candidate is eligible. Otherwise its children `.search.single` and `.search.pair` (when the single phase found nothing before the deadline) carry `candidates`, `evaluated_moves` and `deadline_hit`.
 - `.validation_wait`: the rest of the validation delay after the search.
 - `.validate`: the fresh snapshot, candidate preparation and rescoring of the kept moves.
-- `.batch`: batch growth, with `seeds` and `joint_simulations`.
+- `.batch`: growing the chosen move into a batch move, with `joint_simulations`.
 
 `karpenter.disruption.simulate_scheduling` spans nest under the phase that ran them.
 
