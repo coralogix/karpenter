@@ -94,13 +94,14 @@ func countMoveEvaluation(result string) {
 	ScoreBasedMoveEvaluationsTotal.Inc(map[string]string{moveEvaluationResultLabel: result})
 }
 
-func logScoreDecision(ctx context.Context, choice moveChoice, stats searchStats, filtered filteredCandidates, duration time.Duration) {
+func logScoreDecision(ctx context.Context, choice moveChoice, stats searchStats, filtered filteredCandidates, wasteByNodePool map[string]float64, duration time.Duration) {
 	fields := []interface{}{
 		"eligibleCandidates", len(filtered.Eligible), "candidatesBlockedByDisruptionPacing", filtered.PacingHeld, "candidatesBlockedByDisruptionBudget", filtered.BudgetBlocked, "candidatesBlockedByNewPodProtection", filtered.WithNewPods,
 		"evaluatedMoves", stats.Evaluated, "keptMoves", len(choice.Kept),
 		"simulationErrors", stats.Errors, "noOp", stats.NoOp, "noSavings", stats.NoSavings, "nonPositiveScore", stats.NonPositiveScore,
 		"pairsEvaluated", stats.PairsEvaluated, "deadlineHit", stats.TimedOut, "duration", duration,
 		"budgetBlockedNodePools", filtered.BudgetBlockedPools, "pacingBlockedNodePools", filtered.PacingBlockedPools,
+		"nodePoolWasteVCPUe", wasteByNodePool,
 	}
 	validationFailures := map[string]int{}
 	for _, m := range choice.Kept {

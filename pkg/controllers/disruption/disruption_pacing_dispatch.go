@@ -157,10 +157,13 @@ func isDisruptionPaced(method Method) bool {
 	return method.Reason() == v1.DisruptionReasonUnderutilized || method.Reason() == v1.DisruptionReasonDrifted
 }
 
+// refreshDisruptionPacing also records NodePool waste, reusing the NodePools that pacing lists.
 func (c *Controller) refreshDisruptionPacing(ctx context.Context) error {
-	if err := c.refreshDisruptionPacingFrom(ctx, c.kubeClient); err != nil {
+	nodePools, err := c.refreshDisruptionPacingFrom(ctx, c.kubeClient)
+	if err != nil {
 		return err
 	}
+	c.recordNodePoolWaste(nodePools)
 	// The reason affects only the disrupting counts, which pacing doesn't use.
 	nodeCounts, _ := NodePoolStats(c.cluster, v1.DisruptionReasonUnderutilized)
 	c.disruptionPacing.recordRates(nodeCounts)
@@ -172,18 +175,19 @@ func (c *Controller) refreshDisruptionPacingForAdmission(ctx context.Context) er
 	if reader == nil {
 		reader = c.kubeClient
 	}
-	return c.refreshDisruptionPacingFrom(ctx, reader)
+	_, err := c.refreshDisruptionPacingFrom(ctx, reader)
+	return err
 }
 
-func (c *Controller) refreshDisruptionPacingFrom(ctx context.Context, reader client.Reader) error {
+func (c *Controller) refreshDisruptionPacingFrom(ctx context.Context, reader client.Reader) ([]*v1.NodePool, error) {
 	nodePools, err := listManagedNodePools(ctx, reader, c.cloudProvider)
 	if err != nil {
-		return fmt.Errorf("listing managed NodePools, %w", err)
+		return nil, fmt.Errorf("listing managed NodePools, %w", err)
 	}
 	if c.disruptionPacing.Refresh(nodePools, c.recorder) {
 		c.cluster.MarkUnconsolidated()
 	}
-	return nil
+	return nodePools, nil
 }
 
 func listManagedNodePools(ctx context.Context, reader client.Reader, cp cloudprovider.CloudProvider) ([]*v1.NodePool, error) {

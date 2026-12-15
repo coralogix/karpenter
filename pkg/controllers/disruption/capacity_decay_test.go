@@ -95,14 +95,16 @@ func givenStandbyNodesOldestFirst(count int, annotations map[string]string) (*v1
 	nodeClaims, nodes := standbyTestNodeClaims(nodePool, count)
 	ExpectApplied(ctx, env.Client, nodePool)
 	for i, node := range nodes {
-		node.Spec.Taints = append(node.Spec.Taints, v1.StandbyNoScheduleTaint)
-		node.Annotations = lo.Assign(node.Annotations, map[string]string{
-			v1.StandbyNodeAnnotationKey: env.Clock.Now().Add(time.Duration(i-count) * time.Minute).UTC().Format(time.RFC3339Nano),
-		})
+		markStandby(node, env.Clock.Now().Add(time.Duration(i-count)*time.Minute))
 		ExpectApplied(ctx, env.Client, nodeClaims[i], node)
 	}
 	refreshStandbyStates(nodes, nodeClaims)
 	return nodePool, nodeClaims, nodes
+}
+
+func markStandby(node *corev1.Node, since time.Time) {
+	node.Spec.Taints = append(node.Spec.Taints, v1.StandbyNoScheduleTaint)
+	node.Annotations = lo.Assign(node.Annotations, map[string]string{v1.StandbyNodeAnnotationKey: since.UTC().Format(time.RFC3339Nano)})
 }
 
 func expectReclaimedInOrder(nodes ...*corev1.Node) {
