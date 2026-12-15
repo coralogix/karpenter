@@ -39,6 +39,7 @@ import (
 
 func TestChooseMove_growsChosenMoveIntoBatchMoveThatGainsMore(t *testing.T) {
 	a, b := namedCandidate(t, "a", 1), namedCandidate(t, "b", 1)
+	inOneNodePool(a, b)
 	kept := []*move{singleMove(a, 3)}
 	batchable := []*move{kept[0], singleMove(b, 2)}
 	selectedBefore := counterValuesByLabel(t, "karpenter_voluntary_disruption_score_based_moves_selected_total", "kind")
@@ -54,6 +55,7 @@ func TestChooseMove_growsChosenMoveIntoBatchMoveThatGainsMore(t *testing.T) {
 
 func TestChooseMove_skipsAdditionNeedingNewNodeAndKeepsGrowing(t *testing.T) {
 	a, b, c := namedCandidate(t, "a", 1), namedCandidate(t, "b", 1), namedCandidate(t, "c", 1)
+	inOneNodePool(a, b, c)
 	kept := []*move{singleMove(a, 3)}
 	batchable := []*move{kept[0], singleMove(b, 2), singleMove(c, 2)}
 
@@ -64,6 +66,7 @@ func TestChooseMove_skipsAdditionNeedingNewNodeAndKeepsGrowing(t *testing.T) {
 
 func TestChooseMove_skipsAdditionThatLowersGain(t *testing.T) {
 	a, b, c := namedCandidate(t, "a", 10), namedCandidate(t, "b", 1), namedCandidate(t, "c", 1)
+	inOneNodePool(a, b, c)
 	kept := []*move{singleMove(a, 11)}
 	batchable := []*move{kept[0], singleMove(b, 2), singleMove(c, 2)}
 	fits := map[string]pscheduling.Results{
@@ -115,6 +118,7 @@ func TestChooseMove_growthStopsAtNodePoolBudget(t *testing.T) {
 
 func TestChooseMove_neverAddsKeptMoveThatFailedValidation(t *testing.T) {
 	a, b, c := namedCandidate(t, "a", 1), namedCandidate(t, "b", 1), namedCandidate(t, "c", 1)
+	inOneNodePool(a, c)
 	kept := []*move{singleMove(a, 3), singleMove(b, 2.5)}
 	batchable := []*move{kept[0], kept[1], singleMove(c, 2)}
 
@@ -137,18 +141,6 @@ func TestChooseMove_doesNotGrowMoveNeedingNewNode(t *testing.T) {
 	}
 }
 
-func TestChooseMove_growsOnlyTheChosenMove(t *testing.T) {
-	a, b, c, d := namedCandidate(t, "a", 1), namedCandidate(t, "b", 1), namedCandidate(t, "c", 1), namedCandidate(t, "d", 3)
-	kept := []*move{singleMove(a, 5), singleMove(b, 4)}
-	batchable := []*move{kept[0], kept[1], singleMove(c, 2), singleMove(d, 2)}
-	fits := map[string]pscheduling.Results{"a": {}, "b": {}, "a+c": {}, "b+d": {}}
-
-	cmd := expectBatchMoveSelection(t, jointlyResimulatedTo(fits, nil), kept, batchable)
-
-	// b+d would gain more, but b is not the chosen move.
-	expectSources(t, cmd, "a", "c")
-}
-
 func candidatesInPool(t *testing.T, pool *v1.NodePool, names ...string) []*Candidate {
 	t.Helper()
 	return lo.Map(names, func(name string, _ int) *Candidate {
@@ -156,6 +148,13 @@ func candidatesInPool(t *testing.T, pool *v1.NodePool, names ...string) []*Candi
 		c.NodePool, c.reschedulablePods = pool, []*corev1.Pod{{}}
 		return c
 	})
+}
+
+func inOneNodePool(candidates ...*Candidate) {
+	pool := &v1.NodePool{ObjectMeta: metav1.ObjectMeta{Name: "pool"}}
+	for _, c := range candidates {
+		c.NodePool = pool
+	}
 }
 
 func rescoreChecksFor(candidates []*Candidate, budgets map[string]int, pacing *DisruptionPacing) rescoreChecks {

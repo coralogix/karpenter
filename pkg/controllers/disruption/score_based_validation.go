@@ -36,8 +36,6 @@ var errWholeCommandPacing = errors.New("whole-command pacing")
 
 const validationErrorReason = "error"
 
-var scoreBasedKeptMovesLimit = 10
-
 type validationStatus int
 
 const (
@@ -174,9 +172,16 @@ func validateKeptMoves(ctx context.Context, evaluator moveEvaluator, recorder ev
 	return kept
 }
 
-// keptMoves are the feasible moves validated after the delay. The limit only bounds validation work.
+// keptMoves are the feasible moves validated after the delay: each NodePool's highest-scoring move, which it runs or
+// waits for.
 func keptMoves(feasible []*move) []*move {
-	return feasible[:min(len(feasible), scoreBasedKeptMovesLimit)]
+	pools := sets.New[string]()
+	return lo.Filter(feasible, func(m *move, _ int) bool {
+		movePools := sourcePools(m.Command.Candidates)
+		poolsBest := !pools.HasAll(movePools...)
+		pools.Insert(movePools...)
+		return poolsBest
+	})
 }
 
 func rescore(ctx context.Context, evaluator moveEvaluator, m *move) {

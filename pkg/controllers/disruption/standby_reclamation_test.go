@@ -332,8 +332,10 @@ func expectNodeReclaimed() {
 	Expect(len(ExpectNodeClaims(ctx, env.Client))).To(Equal(0))
 }
 
+// scoreBasedStandbyNodePool consolidates fast enough that its allowance covers any move by the end of the first
+// validation delay, unless extraAnnotations set its allowance shares.
 func scoreBasedStandbyNodePool(policy v1.ConsolidationPolicy, extraAnnotations map[string]string, budgets []v1.Budget) *v1.NodePool {
-	annotations := map[string]string{v1.ScoreBasedConsolidationAnnotationKey: ""}
+	annotations := map[string]string{v1.ScoreBasedConsolidationAnnotationKey: "", v1.ConsolidationAllowanceFromIdleCapacityAnnotationKey: fastAllowanceFromIdleCapacity}
 	for k, v := range extraAnnotations {
 		annotations[k] = v
 	}
@@ -351,6 +353,8 @@ func scoreBasedStandbyNodePool(policy v1.ConsolidationPolicy, extraAnnotations m
 		},
 	})
 }
+
+const fastAllowanceFromIdleCapacity = "100000%"
 
 func standbyTestNodeClaim(nodePool *v1.NodePool) (*v1.NodeClaim, *corev1.Node) {
 	claims, nodes := standbyTestNodeClaims(nodePool, 1)

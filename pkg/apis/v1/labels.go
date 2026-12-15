@@ -66,9 +66,15 @@ const (
 	DisruptionPacingPerMinuteAnnotationKey     = "karpenter.coralogix.net/disruption-pacing-per-minute"
 	DisruptionPacingPerBatchAnnotationKey      = "karpenter.coralogix.net/disruption-pacing-per-batch"
 	ScoreBasedConsolidationAnnotationKey       = "karpenter.coralogix.net/score-based-consolidation"
+	NewPodProtectionAnnotationKey              = "karpenter.coralogix.net/new-pod-protection"
 	EvacuationTimeoutAnnotationKey             = "karpenter.coralogix.net/evacuation-timeout"
 	ReclamationDelayAnnotationKey              = "karpenter.coralogix.net/reclamation-delay"
 	StandbyNodeAnnotationKey                   = "karpenter.coralogix.net/standby"
+)
+
+// Score-based consolidation's allowance shares, in percent per minute (ADR-0016).
+const (
+	ConsolidationAllowanceFromIdleCapacityAnnotationKey = "karpenter.coralogix.net/consolidation-allowance-from-idle-capacity"
 )
 
 // DefragmentationScoreWeightAnnotationKey sets how much a NodePool's capacity counts in a move's gain (ADR-0019).

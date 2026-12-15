@@ -19,6 +19,7 @@ package disruption
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/rand"
 	"slices"
 	"strconv"
@@ -189,12 +190,13 @@ func TestSearchMoves_stopsOnDeadline(t *testing.T) {
 	}
 }
 
-func TestSearchMoves_keepsTenBest(t *testing.T) {
+func TestSearchMoves_keepsEachNodePoolsBestMove(t *testing.T) {
 	ctx := context.Background()
-	sources := make([][]*Candidate, 12)
+	pools := []*v1.NodePool{{ObjectMeta: metav1.ObjectMeta{Name: "even"}}, {ObjectMeta: metav1.ObjectMeta{Name: "odd"}}}
+	sources := make([][]*Candidate, 6)
 	for i := range sources {
-		candidate := candidateWithPrice(t, float64(i+1))
-		candidate.NodePool = &v1.NodePool{ObjectMeta: metav1.ObjectMeta{Name: strconv.Itoa(i)}}
+		candidate := namedCandidate(t, strconv.Itoa(i), float64(i+1))
+		candidate.NodePool = pools[i%2]
 		sources[i] = []*Candidate{candidate}
 	}
 
@@ -202,20 +204,11 @@ func TestSearchMoves_keepsTenBest(t *testing.T) {
 		return Command{Candidates: candidates}, nil
 	}
 
-	feasible, stats := newTestSearch(moveEvaluator{compute: compute, inputs: testScoringInputs(sources)}).simulate(ctx, sources)
-	moves := keptMoves(feasible)
-	evaluated := stats.Evaluated
-	if len(moves) != scoreBasedKeptMovesLimit {
-		t.Fatalf("evaluations = %d, want %d", len(moves), scoreBasedKeptMovesLimit)
-	}
-	for i, m := range moves {
-		want := strconv.Itoa(11 - i)
-		if m.Command.Candidates[0].NodePool.Name != want {
-			t.Fatalf("evaluation[%d] index = %q, want %q", i, m.Command.Candidates[0].NodePool.Name, want)
-		}
-	}
-	if evaluated < scoreBasedKeptMovesLimit {
-		t.Fatalf("evaluated = %d, want at least %d", evaluated, scoreBasedKeptMovesLimit)
+	feasible, _ := newTestSearch(moveEvaluator{compute: compute, inputs: testScoringInputs(sources)}).simulate(ctx, sources)
+	kept := lo.Map(keptMoves(feasible), func(m *move, _ int) string { return m.Command.Candidates[0].Name() })
+
+	if !slices.Equal(kept, []string{"5", "4"}) {
+		t.Fatalf("kept = %v, want [5 4]", kept)
 	}
 }
 
@@ -449,11 +442,15 @@ func expectRescore(t *testing.T, compute consolidationComputer, inputs scoringIn
 	return chooseMove(moveEvaluator{compute: compute, inputs: inputs}, events.NewRecorder(record.NewFakeRecorder(10)), moves, nil).Command
 }
 
-// chooseMove runs validation, batch move building and selection as ComputeCommands does.
+// chooseMove runs validation, batch move building and selection as ComputeCommands does, with allowances that cover any
+// move.
 func chooseMove(evaluator moveEvaluator, recorder events.Recorder, feasible, batchable []*move) validatedMove {
+	return chooseMoveWithAllowances(evaluator, recorder, feasible, batchable, func(string) float64 { return math.Inf(1) })
+}
+
+func chooseMoveWithAllowances(evaluator moveEvaluator, recorder events.Recorder, feasible, batchable []*move, allowance allowanceFunc) validatedMove {
 	kept := validateKeptMoves(context.Background(), evaluator, recorder, feasible)
-	chosen, _ := selectMove(context.Background(), evaluator, recorder, kept, batchable)
-	return chosen
+	return selectMove(context.Background(), evaluator, recorder, kept, batchable, allowance).Chosen
 }
 
 func namedCandidate(t *testing.T, name string, price float64) *Candidate {
@@ -461,6 +458,8 @@ func namedCandidate(t *testing.T, name string, price float64) *Candidate {
 	c := candidateWithPrice(t, price)
 	c.Node.Name = name
 	c.NodeClaim = &v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Name: name}}
+	// Its own NodePool, so that its move is kept next to other candidates' moves.
+	c.NodePool = &v1.NodePool{ObjectMeta: metav1.ObjectMeta{Name: name}}
 	return c
 }
 
@@ -600,7 +599,7 @@ func scoreBasedTestCandidate(scoreBasedConsolidation bool) *Candidate {
 func TestNoMoveReason_missingReferencePriceComesBeforeBudgets(t *testing.T) {
 	filtered := filteredCandidates{Eligible: []*Candidate{{}}, BudgetBlocked: 1}
 
-	reason := noMoveReason(0, searchStats{NoReferencePrice: true}, filtered)
+	reason := noMoveReason(moveChoice{}, searchStats{NoReferencePrice: true}, filtered)
 
 	if reason != "no_reference_price" {
 		t.Fatalf("reason %q, want no_reference_price", reason)

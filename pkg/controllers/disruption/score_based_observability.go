@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"time"
 
@@ -94,15 +95,15 @@ func countMoveEvaluation(result string) {
 	ScoreBasedMoveEvaluationsTotal.Inc(map[string]string{moveEvaluationResultLabel: result})
 }
 
-func logScoreDecision(ctx context.Context, choice moveChoice, stats searchStats, filtered filteredCandidates, wasteByNodePool map[string]float64, inputs scoringInputs, duration time.Duration) {
+func logScoreDecision(ctx context.Context, choice moveChoice, stats searchStats, filtered filteredCandidates, allowances *consolidationAllowances, inputs scoringInputs, duration time.Duration) {
 	fields := []interface{}{
-		"eligibleCandidates", len(filtered.Eligible), "candidatesBlockedByDisruptionPacing", filtered.PacingHeld, "candidatesBlockedByDisruptionBudget", filtered.BudgetBlocked, "candidatesBlockedByNewPodProtection", filtered.WithNewPods,
+		"eligibleCandidates", len(filtered.Eligible), "candidatesBlockedByDisruptionPacing", filtered.PacingHeld, "candidatesBlockedByDisruptionBudget", filtered.BudgetBlocked,
+		"candidatesBlockedByNewPodProtection", filtered.WithNewPods,
 		"evaluatedMoves", stats.Evaluated, "keptMoves", len(choice.Kept),
 		"simulationErrors", stats.Errors, "noOp", stats.NoOp, "noGain", stats.NoGain,
 		"pairsEvaluated", stats.PairsEvaluated, "deadlineHit", stats.TimedOut, "duration", duration,
 		"budgetBlockedNodePools", filtered.BudgetBlockedPools, "pacingBlockedNodePools", filtered.PacingBlockedPools,
-		"nodePoolWasteVCPUe", wasteByNodePool,
-		"nodePoolDefragmentationScoreWeights", lo.MapValues(wasteByNodePool, func(_ float64, pool string) float64 { return inputs.defragmentationWeight(pool) }),
+		"nodePools", nodePoolsLog(allowances, inputs, choice.Waiting), "waitingNodePools", slices.Sorted(maps.Keys(choice.Waiting)),
 	}
 	validationFailures := map[string]int{}
 	for _, m := range choice.Kept {
@@ -119,33 +120,53 @@ func logScoreDecision(ctx context.Context, choice moveChoice, stats searchStats,
 				alternatives = append(alternatives, moveLog(other))
 			}
 		}
-		fields = append(fields, "move", chosenMoveLog(choice.Chosen), "rank", choice.rank(), "searchScore", choice.Chosen.Move.SearchScore.Score, "rescoredScore", choice.Chosen.Score.Score, "alternatives", alternatives)
+		fields = append(fields, "move", chosenMoveLog(choice.Chosen), "rank", choice.rank(), "searchScore", choice.Chosen.Move.SearchScore.Score, "rescoredScore", choice.Chosen.Score.Score,
+			"alternatives", alternatives)
 		if choice.BatchSimulations > 0 {
 			fields = append(fields, "batchSimulations", choice.BatchSimulations)
 		}
 		log.FromContext(ctx).Info("score-based consolidation move selected", fields...)
 		return
 	}
-	// With no move chosen, every kept move was rejected by validation.
+	// With no move chosen, every kept move was rejected by validation or has a source in a waiting NodePool.
 	rejected := []map[string]interface{}{}
 	for _, m := range choice.Kept[:min(len(choice.Kept), loggedMovesLimit)] {
 		rejected = append(rejected, moveLog(m))
 	}
-	fields = append(fields, "reason", noMoveReason(len(choice.Kept), stats, filtered), "rejectedMoves", rejected)
+	fields = append(fields, "reason", noMoveReason(choice, stats, filtered), "rejectedMoves", rejected)
 	log.FromContext(ctx).Info("score-based consolidation found no move", fields...)
 }
 
+func nodePoolsLog(a *consolidationAllowances, inputs scoringInputs, waiting map[string]float64) map[string]map[string]interface{} {
+	return lo.MapValues(a.paces, func(pace nodePoolPace, pool string) map[string]interface{} {
+		allowance := a.allowance(pool)
+		entry := map[string]interface{}{
+			"wasteVCPUe": pace.waste.vcpue(), "idleCPUVCPUe": pace.waste.idleCores, "idleMemoryVCPUe": pace.waste.idleMemoryGiB / memoryGiBPerVCPUe,
+			"allowanceVCPUe": allowance, "idleCapacityRateVCPUePerMinute": pace.idleCapacityRate(),
+			"defragmentationScoreWeight": inputs.defragmentationWeight(pool),
+		}
+		if share, ok := waiting[pool]; ok && pace.earningRate() > 0 {
+			minutes := math.Max(0, share-allowance) / pace.earningRate()
+			entry["wait"] = time.Duration(minutes * float64(time.Minute)).Round(time.Second).String()
+		}
+		return entry
+	})
+}
+
 // noMoveReason assumes kept moves were all validated, since a pass that errors before validating them logs nothing.
-// Budgets, pacing and new-pod protection explain a pass only when its search finished cleanly and found nothing among
-// the candidates they left; errors, validation rejections and timeouts are more direct causes. They go in the order
-// they are applied, budgets first as the hard limit.
-func noMoveReason(kept int, stats searchStats, filtered filteredCandidates) string {
+// A validated move left unchosen means its NodePools wait for allowance. Budgets, pacing, waiting for allowance and
+// new-pod protection explain a pass only when its search finished cleanly and found nothing among the candidates they
+// left; errors, validation rejections and timeouts are more direct causes. They go in the order they are applied,
+// budgets first as the hard limit.
+func noMoveReason(choice moveChoice, stats searchStats, filtered filteredCandidates) string {
 	switch {
 	case stats.NoReferencePrice:
 		return "no_reference_price"
 	case stats.Errors > 0:
 		return "simulation_error"
-	case kept > 0:
+	case len(choice.Waiting) > 0:
+		return "waiting_for_allowance"
+	case len(choice.Kept) > 0:
 		return "all_rejected_by_validation"
 	case stats.TimedOut:
 		return "timed_out"

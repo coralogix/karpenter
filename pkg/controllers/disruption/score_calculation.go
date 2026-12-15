@@ -28,6 +28,9 @@ import (
 	"sigs.k8s.io/karpenter/pkg/utils/standby"
 )
 
+// memoryGiBPerVCPUe makes CPU and memory one unit, the vCPUe: 1 vCPU or 8 GiB.
+const memoryGiBPerVCPUe = 8
+
 // savingsTolerance is the hourly dollar amount below which savings are float rounding noise, not money. Prices carry at
 // most a few decimal places, while rounding error on sums of hourly prices stays many orders of magnitude below this.
 const savingsTolerance = 1e-9
