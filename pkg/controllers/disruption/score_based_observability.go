@@ -30,18 +30,18 @@ import (
 	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/metrics"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 const (
-	moveEvaluationResultLabel      = "result"
-	moveEvaluationFeasible         = "feasible"
-	moveEvaluationNoOp             = "no_op"
-	moveEvaluationNoSavings        = "no_savings"
-	moveEvaluationNonPositiveScore = "non_positive_score"
-	moveEvaluationError            = "error"
+	moveEvaluationResultLabel = "result"
+	moveEvaluationFeasible    = "feasible"
+	moveEvaluationNoOp        = "no_op"
+	moveEvaluationNoGain      = "no_gain"
+	moveEvaluationError       = "error"
 
 	moveKindLabel = "kind"
 
@@ -65,7 +65,7 @@ var (
 			Name:      "score_based_move_evaluations_total",
 			Help:      "Number of moves simulated by score-based consolidation, by the search and by batch growth. Labeled by result.",
 		},
-		[]opmetrics.Label{{Name: moveEvaluationResultLabel, Help: "The outcome of simulating the move, e.g. `feasible` or `no_savings`."}},
+		[]opmetrics.Label{{Name: moveEvaluationResultLabel, Help: "The outcome of simulating the move, e.g. `feasible` or `no_gain`."}},
 		opmetrics.Alpha,
 	)
 	ScoreBasedMovesSelectedTotal = opmetrics.NewPrometheusCounter(
@@ -82,7 +82,7 @@ var (
 )
 
 func init() {
-	for _, result := range []string{moveEvaluationFeasible, moveEvaluationNoOp, moveEvaluationNoSavings, moveEvaluationNonPositiveScore, moveEvaluationError} {
+	for _, result := range []string{moveEvaluationFeasible, moveEvaluationNoOp, moveEvaluationNoGain, moveEvaluationError} {
 		ScoreBasedMoveEvaluationsTotal.Add(0, map[string]string{moveEvaluationResultLabel: result})
 	}
 	for _, kind := range []moveKind{moveKindSingle, moveKindBatch, moveKindPair} {
@@ -94,14 +94,15 @@ func countMoveEvaluation(result string) {
 	ScoreBasedMoveEvaluationsTotal.Inc(map[string]string{moveEvaluationResultLabel: result})
 }
 
-func logScoreDecision(ctx context.Context, choice moveChoice, stats searchStats, filtered filteredCandidates, wasteByNodePool map[string]float64, duration time.Duration) {
+func logScoreDecision(ctx context.Context, choice moveChoice, stats searchStats, filtered filteredCandidates, wasteByNodePool map[string]float64, inputs scoringInputs, duration time.Duration) {
 	fields := []interface{}{
 		"eligibleCandidates", len(filtered.Eligible), "candidatesBlockedByDisruptionPacing", filtered.PacingHeld, "candidatesBlockedByDisruptionBudget", filtered.BudgetBlocked, "candidatesBlockedByNewPodProtection", filtered.WithNewPods,
 		"evaluatedMoves", stats.Evaluated, "keptMoves", len(choice.Kept),
-		"simulationErrors", stats.Errors, "noOp", stats.NoOp, "noSavings", stats.NoSavings, "nonPositiveScore", stats.NonPositiveScore,
+		"simulationErrors", stats.Errors, "noOp", stats.NoOp, "noGain", stats.NoGain,
 		"pairsEvaluated", stats.PairsEvaluated, "deadlineHit", stats.TimedOut, "duration", duration,
 		"budgetBlockedNodePools", filtered.BudgetBlockedPools, "pacingBlockedNodePools", filtered.PacingBlockedPools,
 		"nodePoolWasteVCPUe", wasteByNodePool,
+		"nodePoolDefragmentationScoreWeights", lo.MapValues(wasteByNodePool, func(_ float64, pool string) float64 { return inputs.defragmentationWeight(pool) }),
 	}
 	validationFailures := map[string]int{}
 	for _, m := range choice.Kept {
@@ -118,9 +119,9 @@ func logScoreDecision(ctx context.Context, choice moveChoice, stats searchStats,
 				alternatives = append(alternatives, moveLog(other))
 			}
 		}
-		fields = append(fields, "move", chosenMoveLog(choice.Chosen), "rank", choice.rank(), "searchScore", choice.Chosen.Move.SearchScore.Total, "rescoredScore", choice.Chosen.Score.Total, "alternatives", alternatives)
-		if choice.Chosen.Kind == moveKindBatch {
-			fields = append(fields, "batchSimulations", choice.BatchMoves.JointSimulations, "batchesGrown", len(choice.BatchMoves.Moves))
+		fields = append(fields, "move", chosenMoveLog(choice.Chosen), "rank", choice.rank(), "searchScore", choice.Chosen.Move.SearchScore.Score, "rescoredScore", choice.Chosen.Score.Score, "alternatives", alternatives)
+		if choice.BatchSimulations > 0 {
+			fields = append(fields, "batchSimulations", choice.BatchSimulations)
 		}
 		log.FromContext(ctx).Info("score-based consolidation move selected", fields...)
 		return
@@ -140,6 +141,8 @@ func logScoreDecision(ctx context.Context, choice moveChoice, stats searchStats,
 // they are applied, budgets first as the hard limit.
 func noMoveReason(kept int, stats searchStats, filtered filteredCandidates) string {
 	switch {
+	case stats.NoReferencePrice:
+		return "no_reference_price"
 	case stats.Errors > 0:
 		return "simulation_error"
 	case kept > 0:
@@ -154,10 +157,8 @@ func noMoveReason(kept int, stats searchStats, filtered filteredCandidates) stri
 		return "held_by_new_pod_protection"
 	case len(filtered.Eligible) == 0:
 		return "no_candidates"
-	case stats.NonPositiveScore > 0:
-		return "no_positive_score_move"
 	}
-	return "no_saving_move"
+	return "no_gain_move"
 }
 
 func chosenMoveLog(chosen validatedMove) map[string]interface{} {
@@ -170,25 +171,39 @@ func chosenMoveLog(chosen validatedMove) map[string]interface{} {
 func moveLog(m *move) map[string]interface{} {
 	rescored := m.Validation != validationFailed
 	entry := commandLog(m.kind(), m.Command, lo.Ternary(rescored, m.ValidationScore, m.SearchScore), m.validationText())
-	if rescored && m.SearchScore.Total != m.ValidationScore.Total {
-		entry["searchScore"] = m.SearchScore.Total
+	if rescored && m.SearchScore.Score != m.ValidationScore.Score {
+		entry["searchScore"] = m.SearchScore.Score
 	}
 	return entry
+}
+
+func (m *move) validationText() string {
+	switch {
+	case !m.validationRejected():
+		return "passed"
+	case m.FailureMessage != "":
+		return fmt.Sprintf("failed: %s (%s)", m.validationFailureReason(), m.FailureMessage)
+	}
+	return "failed: " + m.validationFailureReason()
 }
 
 func commandLog(kind moveKind, cmd Command, score moveScore, validation string) map[string]interface{} {
 	sources := []map[string]interface{}{}
 	for _, c := range cmd.Candidates {
-		sources = append(sources, map[string]interface{}{"node": c.Name(), "nodePool": c.NodePool.Name, "instanceType": c.Labels()[corev1.LabelInstanceTypeStable], "capacityType": c.Labels()[v1.CapacityTypeLabelKey], "price": c.Price})
+		sources = append(sources, map[string]interface{}{"node": c.Name(), "nodePool": c.NodePool.Name, "instanceType": c.Labels()[corev1.LabelInstanceTypeStable], "capacityType": c.Labels()[v1.CapacityTypeLabelKey], "price": c.Price,
+			"capacityVCPUe": capacityVCPUe(c.Allocatable())})
 	}
+	existing := lo.KeyBy(cmd.Results.ExistingNodes, func(n *pscheduling.ExistingNode) string { return n.Name() })
 	destinations := []map[string]interface{}{}
-	for _, name := range slices.Sorted(maps.Keys(score.StandbyPrices)) {
-		destinations = append(destinations, map[string]interface{}{"node": name, "price": score.StandbyPrices[name]})
+	for _, name := range slices.Sorted(maps.Keys(score.StandbyPricesUSDPerHour)) {
+		destinations = append(destinations, map[string]interface{}{"node": name, "nodePool": existing[name].Labels()[v1.NodePoolLabelKey], "price": score.StandbyPricesUSDPerHour[name],
+			"capacityVCPUe": capacityVCPUe(existing[name].Allocatable())})
 	}
 	var newNode interface{}
 	for _, n := range cmd.Results.NewNodeClaims {
 		if len(n.InstanceTypeOptions) > 0 {
-			newNode = map[string]interface{}{"instanceType": n.InstanceTypeOptions[0].Name, "price": score.NewNodePrice}
+			newNode = map[string]interface{}{"instanceType": n.InstanceTypeOptions[0].Name, "nodePool": n.NodePoolName, "price": score.NewNodePriceUSDPerHour,
+				"capacityVCPUe": capacityVCPUe(n.InstanceTypeOptions[0].Allocatable())}
 		}
 	}
 	return map[string]interface{}{"kind": kind, "sources": sources, "newNode": newNode, "reactivatedStandbyNodes": destinations, "score": score, "validation": validation}

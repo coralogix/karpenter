@@ -146,7 +146,7 @@ func TestSearchMoves_ranksScore(t *testing.T) {
 		return Command{Candidates: candidates}, nil
 	}
 
-	winner, stats := newTestSearch(moveEvaluator{compute: compute, inputs: testScoreInputs(sources)}).simulate(ctx, sources)
+	winner, stats := newTestSearch(moveEvaluator{compute: compute, inputs: testScoringInputs(sources)}).simulate(ctx, sources)
 	evaluated := stats.Evaluated
 	if len(winner) != 2 {
 		t.Fatalf("evaluations = %d, want 2", len(winner))
@@ -202,7 +202,7 @@ func TestSearchMoves_keepsTenBest(t *testing.T) {
 		return Command{Candidates: candidates}, nil
 	}
 
-	feasible, stats := newTestSearch(moveEvaluator{compute: compute, inputs: testScoreInputs(sources)}).simulate(ctx, sources)
+	feasible, stats := newTestSearch(moveEvaluator{compute: compute, inputs: testScoringInputs(sources)}).simulate(ctx, sources)
 	moves := keptMoves(feasible)
 	evaluated := stats.Evaluated
 	if len(moves) != scoreBasedKeptMovesLimit {
@@ -241,7 +241,7 @@ func TestSearchMoves_returnsPartialOnTimeout(t *testing.T) {
 		return Command{Candidates: candidates}, nil
 	}
 
-	moves, stats := moveSearch{evaluator: moveEvaluator{compute: compute, inputs: testScoreInputs(sources)}, deadline: deadline, random: rand.New(rand.NewSource(1)), clk: fakeClock}.simulate(ctx, sources) //nolint:gosec
+	moves, stats := moveSearch{evaluator: moveEvaluator{compute: compute, inputs: testScoringInputs(sources)}, deadline: deadline, random: rand.New(rand.NewSource(1)), clk: fakeClock}.simulate(ctx, sources) //nolint:gosec
 	if !stats.TimedOut {
 		t.Fatal("expected stats.TimedOut")
 	}
@@ -256,15 +256,15 @@ func TestSearchMoves_returnsPartialOnTimeout(t *testing.T) {
 func TestChooseMove_runsHigherRescoredMoveAsResimulated(t *testing.T) {
 	highSearch, lowSearch := namedCandidate(t, "high-search", 10), namedCandidate(t, "low-search", 5)
 	moves := []*move{
-		{Command: Command{Candidates: []*Candidate{highSearch}, Results: pscheduling.Results{ExistingNodes: standbyReactivationResults("standby-expensive", 1)}}, SearchScore: moveScore{Total: 9}},
-		{Command: Command{Candidates: []*Candidate{lowSearch}}, SearchScore: moveScore{Total: 5}},
+		{Command: Command{Candidates: []*Candidate{highSearch}, Results: pscheduling.Results{ExistingNodes: standbyReactivationResults("standby-expensive", 1)}}, SearchScore: moveScore{Score: 9}},
+		{Command: Command{Candidates: []*Candidate{lowSearch}}, SearchScore: moveScore{Score: 5}},
 	}
 	compute := resimulatedTo(map[string]pscheduling.Results{
 		"high-search": {ExistingNodes: standbyReactivationResults("standby-costly", 6)},
 		"low-search":  {ExistingNodes: standbyReactivationResults("standby-cheap", 0.01)},
 	})
 
-	cmd := expectRescore(t, compute, testScoreInputs(sourcesOf(moves)), moves)
+	cmd := expectRescore(t, compute, testScoringInputs(sourcesOf(moves)), moves)
 
 	if cmd.Candidates[0].Name() != "low-search" {
 		t.Fatalf("chosen candidate = %q, want low-search", cmd.Candidates[0].Name())
@@ -274,45 +274,32 @@ func TestChooseMove_runsHigherRescoredMoveAsResimulated(t *testing.T) {
 	}
 }
 
-func TestChooseMove_rejectsRescoredMoveWithoutSavings(t *testing.T) {
+func TestChooseMove_rejectsRescoredMoveWithoutGain(t *testing.T) {
 	source := namedCandidate(t, "source", 0.10)
+	// The standby node has the source's NodePool, capacity and price.
 	results := pscheduling.Results{ExistingNodes: standbyReactivationResults("standby-a", 0.10)}
-	moves := []*move{{Command: Command{Candidates: []*Candidate{source}, Results: results}, SearchScore: moveScore{Total: 0.10}}}
+	results.ExistingNodes[0].Node.Labels = map[string]string{v1.NodePoolLabelKey: source.NodePool.Name}
+	results.ExistingNodes[0].Node.Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
+	moves := []*move{{Command: Command{Candidates: []*Candidate{source}, Results: results}, SearchScore: moveScore{Score: 0.10}}}
 
-	cmd := expectRescore(t, resimulatedTo(map[string]pscheduling.Results{"source": results}), testScoreInputs(sourcesOf(moves)), moves)
-
-	if len(cmd.Candidates) != 0 {
-		t.Fatalf("command candidates = %d, want 0", len(cmd.Candidates))
-	}
-	if moves[0].validationText() != "failed: no_savings" {
-		t.Fatalf("validation = %q, want failed: no_savings", moves[0].validationText())
-	}
-}
-
-func TestChooseMove_rejectsPositiveSavingsWithNonPositiveRescoredScore(t *testing.T) {
-	source := namedCandidate(t, "source", 1)
-	moves := []*move{{Command: Command{Candidates: []*Candidate{source}}, SearchScore: moveScore{Total: 2}}}
-	inputs := testScoreInputs(sourcesOf(moves))
-	source.Node.Status.Allocatable = nil
-
-	cmd := expectRescore(t, resimulatedTo(map[string]pscheduling.Results{"source": {}}), inputs, moves)
+	cmd := expectRescore(t, resimulatedTo(map[string]pscheduling.Results{"source": results}), testScoringInputs(sourcesOf(moves)), moves)
 
 	if len(cmd.Candidates) != 0 {
 		t.Fatalf("command candidates = %d, want 0", len(cmd.Candidates))
 	}
-	if moves[0].ValidationScore.Savings <= 0 || moves[0].validationText() != "failed: non_positive_score" {
-		t.Fatalf("rescored savings %v, validation = %q, want positive savings and failed: non_positive_score", moves[0].ValidationScore.Savings, moves[0].validationText())
+	if moves[0].validationText() != "failed: no_gain" {
+		t.Fatalf("validation = %q, want failed: no_gain", moves[0].validationText())
 	}
 }
 
 func TestChooseMove_noOpFailsWithSchedulingAndNextMoveRuns(t *testing.T) {
 	high, low := namedCandidate(t, "high-score", 0.50), namedCandidate(t, "low-score", 0.10)
 	moves := []*move{
-		{Command: Command{Candidates: []*Candidate{high}}, SearchScore: moveScore{Total: 0.50}},
-		{Command: Command{Candidates: []*Candidate{low}}, SearchScore: moveScore{Total: 0.10}},
+		{Command: Command{Candidates: []*Candidate{high}}, SearchScore: moveScore{Score: 0.50}},
+		{Command: Command{Candidates: []*Candidate{low}}, SearchScore: moveScore{Score: 0.10}},
 	}
 
-	cmd := expectRescore(t, resimulatedTo(map[string]pscheduling.Results{"low-score": {}}), testScoreInputs(sourcesOf(moves)), moves)
+	cmd := expectRescore(t, resimulatedTo(map[string]pscheduling.Results{"low-score": {}}), testScoringInputs(sourcesOf(moves)), moves)
 
 	if len(cmd.Candidates) != 1 || cmd.Candidates[0] != low {
 		t.Fatalf("command candidates = %v, want low-score", cmd.Candidates)
@@ -325,12 +312,12 @@ func TestChooseMove_noOpFailsWithSchedulingAndNextMoveRuns(t *testing.T) {
 func TestChooseMove_candidateEventsOnlyOnChosenMoveAndRejectedEventsOnEveryFailedMove(t *testing.T) {
 	recorder := test.NewEventRecorder()
 	moves := []*move{
-		{Command: Command{Candidates: []*Candidate{namedCandidate(t, "fails-first", 0.50)}}, SearchScore: moveScore{Total: 0.50}},
-		{Command: Command{Candidates: []*Candidate{namedCandidate(t, "chosen", 0.30)}}, SearchScore: moveScore{Total: 0.30}},
-		{Command: Command{Candidates: []*Candidate{namedCandidate(t, "fails-last", 0.10)}}, SearchScore: moveScore{Total: 0.10}},
+		{Command: Command{Candidates: []*Candidate{namedCandidate(t, "fails-first", 0.50)}}, SearchScore: moveScore{Score: 0.50}},
+		{Command: Command{Candidates: []*Candidate{namedCandidate(t, "chosen", 0.30)}}, SearchScore: moveScore{Score: 0.30}},
+		{Command: Command{Candidates: []*Candidate{namedCandidate(t, "fails-last", 0.10)}}, SearchScore: moveScore{Score: 0.10}},
 	}
 
-	chooseMove(moveEvaluator{compute: resimulatedTo(map[string]pscheduling.Results{"chosen": {}}), inputs: testScoreInputs(sourcesOf(moves))}, recorder, moves, nil)
+	chooseMove(moveEvaluator{compute: resimulatedTo(map[string]pscheduling.Results{"chosen": {}}), inputs: testScoringInputs(sourcesOf(moves))}, recorder, moves, nil)
 
 	if got := involvedObjectNames(recorder, events.ConsolidationCandidate); !slices.Equal(got, []string{"chosen"}) {
 		t.Errorf("ConsolidationCandidate events on %v, want only the chosen move's source", got)
@@ -342,14 +329,14 @@ func TestChooseMove_candidateEventsOnlyOnChosenMoveAndRejectedEventsOnEveryFaile
 
 func TestChooseMove_countsSelectedKindAndEveryFailedValidation(t *testing.T) {
 	moves := []*move{
-		{Command: Command{Candidates: []*Candidate{namedCandidate(t, "no-longer-fits", 0.50)}}, SearchScore: moveScore{Total: 0.50}},
-		{Command: Command{Candidates: []*Candidate{namedCandidate(t, "chosen", 0.30)}}, SearchScore: moveScore{Total: 0.30}},
-		{Command: Command{Candidates: []*Candidate{namedCandidate(t, "no-longer-saves", 0.10)}}, SearchScore: moveScore{Total: 0.10}},
-		{Command: Command{Candidates: []*Candidate{namedCandidate(t, "simulation-errors", 0.05)}}, SearchScore: moveScore{Total: 0.05}},
+		{Command: Command{Candidates: []*Candidate{namedCandidate(t, "no-longer-fits", 0.50)}}, SearchScore: moveScore{Score: 0.50}},
+		{Command: Command{Candidates: []*Candidate{namedCandidate(t, "chosen", 0.30)}}, SearchScore: moveScore{Score: 0.30}},
+		{Command: Command{Candidates: []*Candidate{namedCandidate(t, "no-longer-gains", 0.10)}}, SearchScore: moveScore{Score: 0.10}},
+		{Command: Command{Candidates: []*Candidate{namedCandidate(t, "simulation-errors", 0.05)}}, SearchScore: moveScore{Score: 0.05}},
 	}
 	resimulate := resimulatedTo(map[string]pscheduling.Results{
 		"chosen":          {},
-		"no-longer-saves": {ExistingNodes: standbyReactivationResults("standby-costly", 1)},
+		"no-longer-gains": {ExistingNodes: standbyReactivationResults("standby-costly", 2)},
 	})
 	compute := func(ctx context.Context, candidates ...*Candidate) (Command, error) {
 		if candidates[0].Name() == "simulation-errors" {
@@ -360,7 +347,7 @@ func TestChooseMove_countsSelectedKindAndEveryFailedValidation(t *testing.T) {
 	selectedBefore := counterValuesByLabel(t, "karpenter_voluntary_disruption_score_based_moves_selected_total", "kind")
 	failedBefore := counterValuesByLabel(t, "karpenter_voluntary_disruption_failed_validations_total", ConsolidationTypeLabel)
 
-	expectRescore(t, compute, testScoreInputs(sourcesOf(moves)), moves)
+	expectRescore(t, compute, testScoringInputs(sourcesOf(moves)), moves)
 
 	selected := counterValuesByLabel(t, "karpenter_voluntary_disruption_score_based_moves_selected_total", "kind")
 	if delta := selected[string(moveKindSingle)] - selectedBefore[string(moveKindSingle)]; delta != 1 {
@@ -387,7 +374,7 @@ func TestChooseMove_rejectsMoveByWholeCommandPacing(t *testing.T) {
 		cluster:                    state.NewCluster(clk, nil, nil),
 		pacing:                     pacing,
 	}
-	moves := []*move{{Command: Command{Candidates: []*Candidate{a, b}}, SearchScore: moveScore{Total: 2}}}
+	moves := []*move{{Command: Command{Candidates: []*Candidate{a, b}}, SearchScore: moveScore{Score: 2}}}
 
 	computed := false
 	compute := func(ctx context.Context, candidates ...*Candidate) (Command, error) {
@@ -395,7 +382,7 @@ func TestChooseMove_rejectsMoveByWholeCommandPacing(t *testing.T) {
 		return resimulatedTo(map[string]pscheduling.Results{"a": {}})(ctx, candidates...)
 	}
 
-	cmd := expectRescore(t, checks.wrap(compute), testScoreInputs(sourcesOf(moves)), moves)
+	cmd := expectRescore(t, checks.wrap(compute), testScoringInputs(sourcesOf(moves)), moves)
 
 	if len(cmd.Candidates) != 0 {
 		t.Fatalf("command candidates = %d, want 0", len(cmd.Candidates))
@@ -457,7 +444,7 @@ func resimulatedTo(byFirstSource map[string]pscheduling.Results) consolidationCo
 	}
 }
 
-func expectRescore(t *testing.T, compute consolidationComputer, inputs scoreInputs, moves []*move) Command {
+func expectRescore(t *testing.T, compute consolidationComputer, inputs scoringInputs, moves []*move) Command {
 	t.Helper()
 	return chooseMove(moveEvaluator{compute: compute, inputs: inputs}, events.NewRecorder(record.NewFakeRecorder(10)), moves, nil).Command
 }
@@ -465,7 +452,8 @@ func expectRescore(t *testing.T, compute consolidationComputer, inputs scoreInpu
 // chooseMove runs validation, batch move building and selection as ComputeCommands does.
 func chooseMove(evaluator moveEvaluator, recorder events.Recorder, feasible, batchable []*move) validatedMove {
 	kept := validateKeptMoves(context.Background(), evaluator, recorder, feasible)
-	return selectMove(recorder, kept, buildBatchMoves(context.Background(), evaluator, kept, batchable).Moves)
+	chosen, _ := selectMove(context.Background(), evaluator, recorder, kept, batchable)
+	return chosen
 }
 
 func namedCandidate(t *testing.T, name string, price float64) *Candidate {
@@ -508,14 +496,6 @@ func counterValuesByLabel(t *testing.T, name, label string) map[string]float64 {
 	return values
 }
 
-func collectFakeRecorderEvents(fakeRecorder *record.FakeRecorder) []string {
-	var events []string
-	for len(fakeRecorder.Events) > 0 {
-		events = append(events, <-fakeRecorder.Events)
-	}
-	return events
-}
-
 func candidateWithPrice(t *testing.T, price float64) *Candidate {
 	t.Helper()
 	offering := &cloudprovider.Offering{
@@ -549,21 +529,17 @@ func candidateWithPrice(t *testing.T, price float64) *Candidate {
 	}
 }
 
-// testScoreInputs gives every source one CPU, a baseline of 1 and a utilization weight of 1, so a move without requests
-// scores its savings plus 1 per source.
-func testScoreInputs(sources [][]*Candidate) scoreInputs {
-	inputs := scoreInputs{
-		pricePerCPUByCapacityKey:    map[capacityKey]float64{},
-		utilizationWeightByNodePool: map[string]float64{},
-	}
+// testScoringInputs gives every source one CPU at weight 1 and converts $1/h into 1 vCPUe, so a move without pods or
+// new nodes gains 1 per source plus its savings, and scores 8 times that.
+func testScoringInputs(sources [][]*Candidate) scoringInputs {
+	weights := map[string]float64{}
 	for _, nodes := range sources {
 		for _, c := range nodes {
 			c.Node.Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
-			inputs.pricePerCPUByCapacityKey[capacityKeyOf(c.StateNode)] = 1
-			inputs.utilizationWeightByNodePool[c.NodePool.Name] = 1
+			weights[c.NodePool.Name] = 1
 		}
 	}
-	return inputs
+	return scoringInputs{referencePriceUSDPerVCPUeHour: 1, defragmentationWeightByNodePool: weights}
 }
 
 func sourcesOf(moves []*move) [][]*Candidate {
@@ -618,5 +594,15 @@ func scoreBasedTestCandidate(scoreBasedConsolidation bool) *Candidate {
 		reschedulablePods:        []*corev1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: "pod"}}},
 		DisruptionCost:           disruptionutils.PerNodeBaseDisruptionCost + 1,
 		RescheduleDisruptionCost: disruptionutils.PerNodeBaseDisruptionCost + 1,
+	}
+}
+
+func TestNoMoveReason_missingReferencePriceComesBeforeBudgets(t *testing.T) {
+	filtered := filteredCandidates{Eligible: []*Candidate{{}}, BudgetBlocked: 1}
+
+	reason := noMoveReason(0, searchStats{NoReferencePrice: true}, filtered)
+
+	if reason != "no_reference_price" {
+		t.Fatalf("reason %q, want no_reference_price", reason)
 	}
 }

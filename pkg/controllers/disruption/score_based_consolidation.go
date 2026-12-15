@@ -27,6 +27,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	disruptionevents "sigs.k8s.io/karpenter/pkg/controllers/disruption/events"
@@ -93,10 +94,15 @@ func (s *ScoreBasedConsolidation) ComputeCommands(ctx context.Context, _ map[str
 	defer func() {
 		// A failed pass writes no decision log; the controller reports the error.
 		if err == nil {
-			logScoreDecision(ctx, choice, stats, filtered, snapshot.wasteByNodePool, searchDuration)
+			logScoreDecision(ctx, choice, stats, filtered, snapshot.wasteByNodePool, snapshot.scoringInputs, searchDuration)
 		}
 	}()
 
+	if len(filtered.Eligible) > 0 && snapshot.referencePriceErr != nil {
+		log.FromContext(ctx).Error(snapshot.referencePriceErr, "score-based consolidation makes no move without a reference price")
+		stats.NoReferencePrice = true
+		return []Command{}, nil
+	}
 	var feasible []*move
 	feasible, stats, err = s.searchForMoves(ctx, filtered.Eligible, snapshot, deadline)
 	searchDuration = s.clock.Since(start)
@@ -118,12 +124,11 @@ func (s *ScoreBasedConsolidation) ComputeCommands(ctx context.Context, _ map[str
 	}
 	batchable := filterBatchable(feasible)
 	var evaluator moveEvaluator
-	evaluator, choice.Kept, err = s.validate(ctx, feasible, batchable)
+	evaluator, choice.Kept, err = s.validate(ctx, snapshot.scoringInputs, feasible, batchable)
 	if err != nil {
 		return []Command{}, err
 	}
-	choice.BatchMoves = buildBatchMoves(ctx, evaluator, choice.Kept, batchable)
-	choice.Chosen = selectMove(s.recorder, choice.Kept, choice.BatchMoves.Moves)
+	choice.Chosen, choice.BatchSimulations = selectMove(ctx, evaluator, s.recorder, choice.Kept, batchable)
 	if choice.Chosen.Move == nil {
 		return []Command{}, nil
 	}
@@ -213,7 +218,7 @@ func (s *ScoreBasedConsolidation) searchForMoves(ctx context.Context, candidates
 		return nil, searchStats{}, err
 	}
 	search := moveSearch{
-		evaluator: moveEvaluator{compute: compute, inputs: snapshot.scoreInputs},
+		evaluator: moveEvaluator{compute: compute, inputs: snapshot.scoringInputs},
 		budgets:   snapshot.disruptionBudgetByNodePool,
 		pacing:    s.disruptionPacing,
 		deadline:  deadline,
@@ -246,27 +251,27 @@ func (r withoutCandidateEvents) Publish(evts ...events.Event) {
 }
 
 type moveChoice struct {
-	Chosen     validatedMove
-	Kept       []*move
-	BatchMoves batchMovesBuildingResult
+	Chosen           validatedMove
+	Kept             []*move
+	BatchSimulations int
 }
 
-// selectMove keeps search order among equal scores, ranking a batch move right after the kept move it was built from.
-func selectMove(recorder events.Recorder, kept []*move, batchMoves []validatedMove) validatedMove {
-	var moves []validatedMove
-	for _, m := range kept {
-		if m.Validation != validationPassed {
-			continue
-		}
-		moves = append(moves, m.validated())
-		moves = append(moves, lo.Filter(batchMoves, func(b validatedMove, _ int) bool { return b.Move == m })...)
+// selectMove chooses the highest-scoring validated move, keeping search order among equal scores. A chosen move without
+// a new node is grown into a batch move, which replaces it. It returns the joint simulations batch growth ran.
+func selectMove(ctx context.Context, evaluator moveEvaluator, recorder events.Recorder, kept, batchable []*move) (validatedMove, int) {
+	passed := lo.Filter(kept, func(m *move, _ int) bool { return m.Validation == validationPassed })
+	best := lo.MaxBy(passed, func(a, b *move) bool { return a.ValidationScore.Score > b.ValidationScore.Score })
+	if best == nil {
+		return validatedMove{}, 0
 	}
-	best := lo.MaxBy(moves, func(a, b validatedMove) bool { return a.Score.Total > b.Score.Total })
-	if best.Move != nil {
-		best.Command.EmitCandidateEvents(recorder)
-		ScoreBasedMovesSelectedTotal.Inc(map[string]string{moveKindLabel: string(best.Kind)})
+	chosen := best.validated()
+	simulations := 0
+	if len(chosen.Command.Replacements) == 0 {
+		chosen, simulations = growBatchMove(ctx, evaluator, best, batchable)
 	}
-	return best
+	chosen.Command.EmitCandidateEvents(recorder)
+	ScoreBasedMovesSelectedTotal.Inc(map[string]string{moveKindLabel: string(chosen.Kind)})
+	return chosen, simulations
 }
 
 // rank is the chosen move's position by search score. A batch move ranks as the kept move it was built from.
@@ -292,7 +297,7 @@ func (m validatedMove) splitBySource() []Command {
 	return lo.Map(m.Command.Candidates, func(candidate *Candidate, _ int) Command {
 		cmd := m.Command
 		cmd.Candidates = []*Candidate{candidate}
-		savings := m.Score.Savings * candidate.Price / m.Score.SourcePrice
+		savings := m.Score.SavingsUSDPerHour * candidate.Price / m.Score.SourcePriceUSDPerHour
 		cmd.scoreSavings = &savings
 		return cmd
 	})

@@ -83,6 +83,7 @@ func givenPairMoveSources(firstSourcePool, secondSourcePool *v1.NodePool) {
 	small := pairMoveInstanceType("pair-source", "2", 1)
 	large := pairMoveInstanceType("pair-destination", "4", 1.5)
 	cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{small, large}
+	useReferenceInstanceType(small)
 	clusterCost.Reset()
 	ExpectSingletonReconciled(ctx, pricingController)
 	pools := []*v1.NodePool{firstSourcePool, secondSourcePool}

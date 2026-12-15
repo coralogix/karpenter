@@ -243,6 +243,7 @@ func givenEvacuationSource() (*v1.NodeClaim, *corev1.Node, *corev1.Pod) {
 	expensive := paceOnDemandInstanceType("evacuation-source", 10)
 	cheap := paceOnDemandInstanceType("evacuation-replacement", 1)
 	cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{expensive, cheap}
+	useReferenceInstanceType(cheap)
 	clusterCost.Reset()
 	ExpectSingletonReconciled(ctx, pricingController)
 	pool := scoreBasedStandbyNodePool(v1.ConsolidationPolicyWhenEmptyOrUnderutilized,

@@ -26,6 +26,7 @@ import (
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
+	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/utils/pdb"
 )
 
@@ -35,7 +36,8 @@ type clusterSnapshot struct {
 	// budgetUsedUpByDisruptionsInProgress holds, for each NodePool whose budget allows disruptions but has none left,
 	// the number of its nodes already disrupting.
 	budgetUsedUpByDisruptionsInProgress map[string]int
-	scoreInputs                         scoreInputs
+	scoringInputs                       scoringInputs
+	referencePriceErr                   error
 	wasteByNodePool                     map[string]float64
 }
 
@@ -67,7 +69,8 @@ func (s *ScoreBasedConsolidation) prepare(ctx context.Context, onlyNodes sets.Se
 			snapshot.candidates = append(snapshot.candidates, c)
 		}
 	}
-	snapshot.scoreInputs = newScoreInputs(nodes, instanceTypes, snapshot.candidates, s.recorder)
+	snapshot.scoringInputs.defragmentationWeightByNodePool = lo.MapValues(nodePools, func(np *v1.NodePool, _ string) float64 { return readDefragmentationScoreWeight(np, s.recorder) })
+	snapshot.scoringInputs.referencePriceUSDPerVCPUeHour, snapshot.referencePriceErr = lookUpReferencePrice(options.CoralogixFromContext(ctx).ScoreBasedConsolidationReferenceInstanceType, nodePools, instanceTypes)
 	return snapshot, nil
 }
 

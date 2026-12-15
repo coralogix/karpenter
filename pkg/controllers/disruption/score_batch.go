@@ -20,8 +20,6 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"sort"
-	"sync"
 
 	"github.com/samber/lo"
 	"go.opentelemetry.io/otel/attribute"
@@ -31,46 +29,19 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cxtracing"
 )
 
-const scoreBasedBatchMoveSeeds = 3
-
 var scoreBasedBatchSimulationsPerSeed = 32
 
-type batchMovesBuildingResult struct {
-	Moves            []validatedMove
-	JointSimulations int
+// Pairs share nodes, so only single-node moves join a batch.
+func filterBatchable(feasible []*move) []*move {
+	return lo.Filter(feasible, func(e *move, _ int) bool { return e.kind() == moveKindSingle && len(e.Command.Replacements) == 0 })
 }
 
-func buildBatchMoves(ctx context.Context, evaluator moveEvaluator, kept, batchable []*move) batchMovesBuildingResult {
-	seeds := []*move{}
-	for _, m := range kept {
-		if m.Validation == validationPassed && len(m.Command.Replacements) == 0 {
-			seeds = append(seeds, m)
-		}
-	}
-	sort.SliceStable(seeds, func(i, j int) bool { return seeds[i].ValidationScore.Total > seeds[j].ValidationScore.Total })
-	seeds = seeds[:min(len(seeds), scoreBasedBatchMoveSeeds)]
-	ctx, endSpan := cxtracing.Start(ctx, scoreBasedSpanName+".batch", attribute.Int("seeds", len(seeds)))
-	defer endSpan()
-	grown := make([]validatedMove, len(seeds))
-	simulations := make([]int, len(seeds))
-	var wg sync.WaitGroup
-	for i, seed := range seeds {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			grown[i], simulations[i] = growBatchMove(ctx, evaluator, seed, batchable)
-		}()
-	}
-	wg.Wait()
-	jointSimulations := lo.Sum(simulations)
-	trace.SpanFromContext(ctx).SetAttributes(attribute.Int("joint_simulations", jointSimulations))
-	return batchMovesBuildingResult{
-		Moves:            lo.Filter(grown, func(m validatedMove, _ int) bool { return m.Kind == moveKindBatch }),
-		JointSimulations: jointSimulations,
-	}
-}
-
+// growBatchMove adds batchable moves to the chosen move, in score order. An addition sticks if the joint simulation still
+// needs no new node and the joint gain rises. It returns the grown move, or the chosen move if nothing stuck, and the
+// joint simulations it ran.
 func growBatchMove(ctx context.Context, evaluator moveEvaluator, seed *move, batchable []*move) (validatedMove, int) {
+	ctx, endSpan := cxtracing.Start(ctx, scoreBasedSpanName+".batch")
+	defer endSpan()
 	current := seed.validated()
 	simulations := 0
 	for _, addition := range batchable {
@@ -95,11 +66,11 @@ func growBatchMove(ctx context.Context, evaluator moveEvaluator, seed *move, bat
 		if err != nil {
 			log.FromContext(ctx).Error(err, "failed computing score-based consolidation")
 		}
-		// The last accepted batch move is what runs, so an addition must raise the score.
-		if result != moveEvaluationFeasible || len(grown.Command.Replacements) > 0 || grown.Score.Total <= current.Score.Total {
+		if result != moveEvaluationFeasible || len(grown.Command.Replacements) > 0 || grown.Score.GainVCPUe <= current.Score.GainVCPUe+gainTolerance {
 			continue
 		}
 		current = validatedMove{Move: seed, Kind: moveKindBatch, Command: grown.Command, Score: grown.Score}
 	}
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Int("joint_simulations", simulations))
 	return current, simulations
 }
