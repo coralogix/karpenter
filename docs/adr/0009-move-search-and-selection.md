@@ -1,6 +1,6 @@
 # Move search and selection
 
-Status: accepted
+Status: accepted; partly superseded by [ADR-0016](0016-waste-paced-consolidation.md) (which move runs, and how batch moves grow) and [ADR-0015](0015-moves-are-valued-in-vcpue.md) (acceptance: positive gain instead of positive savings and score)
 
 **Amendment (2026-11-16):** During implementation review of ticket 01 (search and selection), the operator approved the selection model in this ADR—validate every kept move, rescore from re-simulation, run the highest positive rescored savings, and allow changed reactivated standby destinations—superseding earlier scratch spec wording that required running the first move that passes validation and rejecting destination changes. The decision is recorded in `.scratch/score-based-consolidation/issues/01-search-and-selection.md` (Comments).
 

@@ -47,7 +47,7 @@ A disruption method that moves pods onto cheaper or better-packed capacity. Upst
 _Avoid_: compaction
 
 **Score-based consolidation**:
-The consolidation method for opted-in NodePools that ranks moves by score and carries out the chosen move as evacuations.
+The consolidation method for opted-in NodePools that ranks moves by score, paces each NodePool by its waste or its missed saving, whichever earns allowance faster, and carries out the chosen move as evacuations.
 _Avoid_: compaction, score-based evacuation
 
 **Move**:
@@ -62,9 +62,49 @@ _Avoid_: batch
 A move of exactly two source nodes whose pods fit on at most one new node.
 _Avoid_: pair, 2→1 move
 
+**vCPUe**:
+The unit for comparing CPU and memory: one vCPU, or 8 GiB of memory.
+_Avoid_: core equivalent, normalized CPU
+
+**Gain**:
+How much better a move leaves the cluster, in vCPUe: its defragmentation term plus its bill saving converted at the reference instance type's price.
+_Avoid_: benefit, savings (savings is only the bill part)
+
+**Defragmentation term**:
+The part of a move's gain that counts capacity: the capacity of the nodes it empties minus the capacity of the empty nodes it brings into use, each multiplied by its NodePool's defragmentation score weight.
+_Avoid_: capacity term, capacity freed
+
+**Defragmentation score weight**:
+How much a NodePool's capacity counts in the defragmentation term, set per NodePool.
+_Avoid_: capacity weight, defragmentation factor
+
+**Reference instance type**:
+The instance type whose on-demand price per vCPUe converts money into vCPUe, set once for the cluster.
+_Avoid_: baseline, reference price
+
+**Eviction cost**:
+What a move loses by evicting pods: the memory of the pods it evicts, in vCPUe.
+_Avoid_: disruption cost (upstream uses it for a different measure)
+
 **Score**:
-The number that ranks moves within one pass. A move whose score is not positive is never chosen.
+A move's gain per eviction cost. It ranks moves; a move whose gain is not positive is never chosen.
 _Avoid_: priority, nodePriorityScore
+
+**Waste**:
+The idle capacity, in vCPUe, that better packing of a NodePool's nodes that run pods could free: their capacity times the smaller of their idle CPU share and idle memory share. Empty and standby nodes don't count.
+_Avoid_: slack, free capacity
+
+**Missed saving**:
+The money a NodePool's best move would save, in vCPUe and never more than that move's gain, which the NodePool loses for as long as it does not make that move.
+_Avoid_: opportunity cost, price waste, missed gain
+
+**Allowance**:
+The eviction cost a NodePool can afford now. It grows from the NodePool's last move, each minute by a set share of its waste or of its missed saving, whichever is larger.
+_Avoid_: budget (a disruption budget is something else), credit, consolidation speed
+
+**New-pod protection**:
+How long a node is kept from evacuation after a pod is scheduled onto it. Pods leaving a node don't extend it.
+_Avoid_: consolidateAfter, cooldown
 
 **Budget-blocked pool**:
 A NodePool that cannot start further scored consolidation moves in this pass because its configurable disruption budget for the relevant reason allows none.

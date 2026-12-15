@@ -1,6 +1,6 @@
 # The move score
 
-Status: accepted
+Status: superseded by [ADR-0015](0015-moves-are-valued-in-vcpue.md) (moves are valued in vCPUe)
 
 Score-based consolidation ranks moves by a score with four terms: normalized cost, utilization, memory balance, and instance-type concentration. The formulas are those of the earlier implementation (branch `CX-54658-compaction-reclamation-1.14`) and are kept unchanged. That implementation is rewritten with simpler edge-case handling. On score-based pools the score replaces upstream's `Balanced` approval rule, so `Balanced` and `WhenEmptyOrUnderutilized` behave the same there.
 
