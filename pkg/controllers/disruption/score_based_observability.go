@@ -142,8 +142,9 @@ func nodePoolsLog(a *consolidationAllowances, inputs scoringInputs, waiting map[
 		allowance := a.allowance(pool)
 		entry := map[string]interface{}{
 			"wasteVCPUe": pace.waste.vcpue(), "idleCPUVCPUe": pace.waste.idleCores, "idleMemoryVCPUe": pace.waste.idleMemoryGiB / memoryGiBPerVCPUe,
-			"allowanceVCPUe": allowance, "idleCapacityRateVCPUePerMinute": pace.idleCapacityRate(),
-			"defragmentationScoreWeight": inputs.defragmentationWeight(pool),
+			"missedSavingVCPUe": pace.missedSavingVCPUe, "allowanceVCPUe": allowance,
+			"idleCapacityRateVCPUePerMinute": pace.idleCapacityRate(), "missedSavingRateVCPUePerMinute": pace.missedSavingRate(),
+			"rateApplied": pace.appliedRate(), "defragmentationScoreWeight": inputs.defragmentationWeight(pool),
 		}
 		if share, ok := waiting[pool]; ok && pace.earningRate() > 0 {
 			minutes := math.Max(0, share-allowance) / pace.earningRate()

@@ -23,6 +23,7 @@ spec:
 |------------|---------|
 | `karpenter.coralogix.net/score-based-consolidation` | Opts the NodePool in (presence is enough; value is ignored). |
 | `karpenter.coralogix.net/consolidation-allowance-from-idle-capacity` | The share of the NodePool's waste its allowance grows by per minute, as a percentage such as `0.15%`. Default **0.15%**. An invalid value, such as one without `%` or not positive, uses the default and raises a Warning event on the NodePool. Set per NodePool, also within a pacing group. See [consolidation allowance](#consolidation-allowance). |
+| `karpenter.coralogix.net/consolidation-allowance-from-missed-saving` | The share of the NodePool's missed saving its allowance grows by per minute, as a percentage such as `1.5%`. Default **1.5%**. Invalid values are handled as for `consolidation-allowance-from-idle-capacity`. Set per NodePool, also within a pacing group. See [consolidation allowance](#consolidation-allowance). |
 | `karpenter.coralogix.net/defragmentation-score-weight` | How much the NodePool's capacity counts in a move's [defragmentation term](#score), as a plain number such as `0.1`. Default **0.4**. `0` is valid: the NodePool's capacity then counts for nothing. An invalid value, such as a negative number or a percentage, uses the default and raises a Warning event on the NodePool. |
 | `karpenter.coralogix.net/reclamation-delay` | How long a node stays on standby before it may be deleted, with or without capacity decay. Default **15s**. |
 | `karpenter.coralogix.net/new-pod-protection` | How long after a pod is scheduled onto a node that node may not be evacuated. Default **0s**, no protection; an invalid value also means no protection and raises an event on the NodePool. See [new-pod protection](#new-pod-protection). |
@@ -155,9 +156,9 @@ Each searched pass logs its decision, including why no move was chosen and how t
 - `alternatives` (or `rejectedMoves` when none was chosen) shows up to three kept moves besides the chosen one, each with its validation result and the validation error, such as which source node is no longer a candidate.
 - `candidatesBlockedByDisruptionBudget`, `candidatesBlockedByDisruptionPacing` and `candidatesBlockedByNewPodProtection` count the candidates that `Underutilized` budgets, pacing and new-pod protection removed before the search.
 - `nodePools` shows, for each score-based NodePool:
-  - its [waste](#waste) (`wasteVCPUe`);
+  - its [waste](#waste) (`wasteVCPUe`) and its [missed saving](#consolidation-allowance) (`missedSavingVCPUe`), the bill saving of its best move, never below 0 and never above that move's gain; the logged move still shows its whole `gainVCPUe` and `savingsVCPUe`;
   - the idle CPU and idle memory its waste is measured from, summed over its nodes, in vCPUe: `idleCPUVCPUe` (idle cores) and `idleMemoryVCPUe` (idle GiB ÷ 8). Waste counts only the scarcer of the two, so these show how much idle capacity of the other resource it leaves out;
-  - the allowance it earns a minute (`idleCapacityRateVCPUePerMinute`);
+  - the allowance it earns a minute from each, `idleCapacityRateVCPUePerMinute` and `missedSavingRateVCPUePerMinute`, and which of them applies (`rateApplied`: `idle_capacity` or `missed_saving`);
   - its allowance (`allowanceVCPUe`);
   - its [defragmentation score weight](#score) (`defragmentationScoreWeight`);
   - while it waits, how long until it can afford its share of the move it waits for (`wait`).
@@ -238,18 +239,31 @@ For example, a node with 16 cores and 64 GiB (24 vCPUe), whose pods (DaemonSets 
 It wastes 12.5% × 24 = 3 vCPUe, not the 2 + 5 = 7 the idle amounts add up to.
 A NodePool with no counted nodes wastes 0.
 
-Waste sets how fast the NodePool consolidates, below.
+Waste, with the missed saving, sets how fast the NodePool consolidates, below.
 
 ### Consolidation allowance
 
-Each NodePool consolidates at a pace set by what it loses by not consolidating: its idle capacity.
+Each NodePool consolidates at a pace set by what it loses by not consolidating: its idle capacity, and the saving its best move would bring.
 It waits until what it has lost since its last move pays for its best move, then runs it.
-A wasteful NodePool moves often; a tidy one moves rarely but never stops.
+A wasteful NodePool, or one whose best move saves a lot, moves often; a tidy one moves rarely but never stops.
 
+- **Missed saving**: the money the NodePool's best move in this pass would save, or 0 when it has none.
+  Every hour the NodePool doesn't make that move, it pays that much more than it needs to.
+  It lets a NodePool whose pods fill its nodes, and so has little waste, still make a move that runs those pods cheaper elsewhere.
+  Only the bill saving counts, not the defragmentation term of the move's gain: idle capacity already earns allowance through waste.
+  A move that saves no money, or raises the bill, has a missed saving of 0.
+  A move whose bill saving is larger than its gain, such as a replacement whose new node takes back capacity, counts only its gain.
+  As a formula, missed saving = max(0, min(gain, bill saving ÷ reference price)), in vCPUe.
+  A move with sources in several NodePools counts its whole bill saving as the missed saving of each NodePool whose best move it is.
 - **Allowance**: the eviction cost a NodePool may spend now.
-  It grows with the time since its last move, by a share of its current waste each minute, set by `consolidation-allowance-from-idle-capacity`.
-  As a formula, the allowance is minutes since its last move × idle-capacity share × waste.
-  At the default 0.15%, a NodePool wasting 100 vCPUe earns 0.15 vCPUe of allowance a minute, so a move evicting 8 GiB (1 vCPUe) waits about 6 minutes 40 seconds.
+  It grows with the time since its last move, at the larger of two rates:
+  - from idle capacity: a share of its current waste, set by `consolidation-allowance-from-idle-capacity`;
+  - from missed saving: a share of its current missed saving, set by `consolidation-allowance-from-missed-saving`.
+
+  The larger rate applies, not their sum: when the best move deletes a partly idle paid node, its bill saving already includes the price of the idle capacity the waste counts.
+  As a formula, the allowance is minutes since its last move × the larger of idle-capacity share × waste and missed-saving share × missed saving.
+  At the default 0.15%, a NodePool wasting 100 vCPUe earns 0.15 vCPUe of allowance a minute from idle capacity, so a move evicting 8 GiB (1 vCPUe) waits about 6 minutes 40 seconds.
+  If that move's bill saving is 60 vCPUe, the default 1.5% earns 0.9 vCPUe a minute from missed saving, which applies instead, and the move waits about 1 minute 7 seconds.
 - **Its clock** restarts whenever a command with a source in the NodePool starts, and any allowance left over is dropped, so a long quiet period buys one move, not a burst.
   The clock is kept in memory; after a restart every NodePool counts from the first disruption pass, which can only delay a move.
 - **Pick first, then wait**: a NodePool's best move is its highest-scoring move in the search, once it passes validation.

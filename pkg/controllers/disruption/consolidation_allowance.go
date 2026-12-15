@@ -34,6 +34,7 @@ import (
 const (
 	invalidConsolidationAllowance           = "InvalidConsolidationAllowance"
 	defaultAllowanceFromIdleCapacityPercent = 0.15
+	defaultAllowanceFromMissedSavingPercent = 1.5
 )
 
 // allowanceFunc returns a NodePool's allowance, in vCPUe: the eviction cost it may spend on its next move.
@@ -52,14 +53,16 @@ type consolidationAllowances struct {
 // nodePoolPace holds what a NodePool's allowance grows from in this pass.
 type nodePoolPace struct {
 	idleCapacityPercentPerMinute float64
+	missedSavingPercentPerMinute float64
 	waste                        nodePoolWaste
+	missedSavingVCPUe            float64
 }
 
 func newConsolidationAllowances(clk clock.Clock) *consolidationAllowances {
 	return &consolidationAllowances{clock: clk, lastMove: map[string]time.Time{}}
 }
 
-// recordPass starts a pass with each NodePool's waste.
+// recordPass starts a pass with each NodePool's waste and no missed saving, until recordMissedSaving.
 func (a *consolidationAllowances) recordPass(nodePools map[string]*v1.NodePool, waste map[string]nodePoolWaste, recorder events.Recorder) {
 	if a.start.IsZero() {
 		a.start = a.clock.Now()
@@ -67,6 +70,7 @@ func (a *consolidationAllowances) recordPass(nodePools map[string]*v1.NodePool, 
 	a.paces = lo.MapValues(waste, func(w nodePoolWaste, pool string) nodePoolPace {
 		return nodePoolPace{
 			idleCapacityPercentPerMinute: readAllowanceShare(nodePools[pool], v1.ConsolidationAllowanceFromIdleCapacityAnnotationKey, defaultAllowanceFromIdleCapacityPercent, recorder),
+			missedSavingPercentPerMinute: readAllowanceShare(nodePools[pool], v1.ConsolidationAllowanceFromMissedSavingAnnotationKey, defaultAllowanceFromMissedSavingPercent, recorder),
 			waste:                        w,
 		}
 	})
@@ -85,6 +89,18 @@ func readAllowanceShare(np *v1.NodePool, annotation string, defaultPercent float
 	return share
 }
 
+// ADR-0016 explains both limits.
+func missedSavingVCPUe(score moveScore) float64 {
+	return math.Max(0, math.Min(score.GainVCPUe, score.SavingsVCPUe))
+}
+
+func (a *consolidationAllowances) recordMissedSaving(missedSavingByPool map[string]float64) {
+	for pool, pace := range a.paces {
+		pace.missedSavingVCPUe = missedSavingByPool[pool]
+		a.paces[pool] = pace
+	}
+}
+
 func (a *consolidationAllowances) allowance(pool string) float64 {
 	last, ok := a.lastMove[pool]
 	if !ok {
@@ -93,12 +109,22 @@ func (a *consolidationAllowances) allowance(pool string) float64 {
 	return a.paces[pool].earningRate() * math.Max(0, a.clock.Since(last).Minutes())
 }
 
+// earningRate is the larger rate, not their sum: a paid node's price already includes the idle capacity the waste counts.
 func (p nodePoolPace) earningRate() float64 {
-	return p.idleCapacityRate()
+	return math.Max(p.idleCapacityRate(), p.missedSavingRate())
 }
 
 func (p nodePoolPace) idleCapacityRate() float64 {
 	return p.idleCapacityPercentPerMinute / 100 * p.waste.vcpue()
+}
+
+func (p nodePoolPace) missedSavingRate() float64 {
+	return p.missedSavingPercentPerMinute / 100 * p.missedSavingVCPUe
+}
+
+// appliedRate names the rate earningRate takes, for the decision log.
+func (p nodePoolPace) appliedRate() string {
+	return lo.Ternary(p.missedSavingRate() > p.idleCapacityRate(), "missed_saving", "idle_capacity")
 }
 
 // restart restarts the clock of every NodePool with a source in a started command, dropping its leftover allowance.
