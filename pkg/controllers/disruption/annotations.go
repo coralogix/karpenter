@@ -67,3 +67,11 @@ func parseNonNegativeFloat(raw string) (float64, error) {
 	}
 	return value, nil
 }
+
+func parsePositiveFloat(raw string) (float64, error) {
+	value, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value <= 0 {
+		return 0, fmt.Errorf("rate must be finite and positive")
+	}
+	return value, nil
+}

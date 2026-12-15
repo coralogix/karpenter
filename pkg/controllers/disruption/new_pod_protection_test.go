@@ -28,7 +28,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
-	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 )
@@ -63,11 +62,10 @@ func givenNewPodProtection(source *v1.NodeClaim, protection string) {
 	GinkgoHelper()
 	pool := &v1.NodePool{}
 	Expect(env.Client.Get(ctx, client.ObjectKey{Name: source.Labels[v1.NodePoolLabelKey]}, pool)).To(Succeed())
-	pool.Annotations[disruption.NewPodProtectionAnnotationKey] = protection
+	pool.Annotations[v1.NewPodProtectionAnnotationKey] = protection
 	ExpectApplied(ctx, env.Client, pool)
 }
 
-// givenArrived makes the pod look scheduled onto its node the given time ago.
 func givenArrived(pod *corev1.Pod, ago time.Duration) {
 	GinkgoHelper()
 	Expect(env.Client.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(Succeed())

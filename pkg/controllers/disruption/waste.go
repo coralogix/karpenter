@@ -30,9 +30,6 @@ import (
 	"sigs.k8s.io/karpenter/pkg/utils/standby"
 )
 
-// memoryGiBPerVCPUe makes CPU and memory one unit, the vCPUe: 1 vCPU or 8 GiB.
-const memoryGiBPerVCPUe = 8
-
 var (
 	NodePoolConsolidationWaste = opmetrics.NewPrometheusGauge(
 		crmetrics.Registry,
@@ -48,13 +45,18 @@ var (
 	wasteMetricStore = metrics.NewStore()
 )
 
-// recordNodePoolWaste sets the waste gauge of every score-based NodePool, and removes the series of NodePools that no
-// longer use score-based consolidation or were deleted.
+// recordNodePoolWaste measures waste once per pass, so the gauge and the allowances use the same values.
 func (c *Controller) recordNodePoolWaste(nodePools []*v1.NodePool) {
-	waste := measureNodePoolWaste(c.cluster.DeepCopyNodes(), lo.SliceToMap(nodePools, func(np *v1.NodePool) (string, *v1.NodePool) { return np.Name, np }))
+	byName := lo.SliceToMap(nodePools, func(np *v1.NodePool) (string, *v1.NodePool) { return np.Name, np })
+	waste := measureNodePoolWaste(c.cluster.DeepCopyNodes(), byName)
 	wasteMetricStore.ReplaceAll(lo.MapValues(waste, func(w nodePoolWaste, pool string) []*metrics.StoreMetric {
 		return []*metrics.StoreMetric{{GaugeMetric: NodePoolConsolidationWaste, Value: w.vcpue(), Labels: map[string]string{metrics.NodePoolLabel: pool}}}
 	}))
+	for _, m := range c.methods {
+		if scoreBased, ok := m.(*ScoreBasedConsolidation); ok {
+			scoreBased.allowances.recordPass(byName, waste, c.recorder)
+		}
+	}
 }
 
 // nodePoolWaste sums the allocatable and idle CPU and memory of a NodePool's nodes that run pods.

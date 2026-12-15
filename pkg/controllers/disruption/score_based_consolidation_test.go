@@ -44,7 +44,8 @@ var _ = Describe("ScoreBasedConsolidation", func() {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "score-based-pool",
 				Annotations: map[string]string{
-					v1.ScoreBasedConsolidationAnnotationKey: "",
+					v1.ScoreBasedConsolidationAnnotationKey:                "",
+					v1.ConsolidationAllowanceFromIdleCapacityAnnotationKey: fastAllowanceFromIdleCapacity,
 				},
 			},
 			Spec: v1.NodePoolSpec{

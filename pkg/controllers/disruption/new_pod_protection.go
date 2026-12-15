@@ -23,17 +23,15 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/utils/clock"
 
+	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/events"
 	podutils "sigs.k8s.io/karpenter/pkg/utils/pod"
 )
 
-const (
-	NewPodProtectionAnnotationKey = "karpenter.coralogix.net/new-pod-protection"
-	InvalidNewPodProtection       = "InvalidNewPodProtection"
-)
+const invalidNewPodProtection = "InvalidNewPodProtection"
 
 func hasNewPods(c *Candidate, clk clock.Clock, recorder events.Recorder) bool {
-	protection := lo.FromPtr(readDurationAnnotation(c.NodePool, recorder, NewPodProtectionAnnotationKey, InvalidNewPodProtection, "0s"))
+	protection := lo.FromPtr(readDurationAnnotation(c.NodePool, recorder, v1.NewPodProtectionAnnotationKey, invalidNewPodProtection, "0s"))
 	if protection == 0 {
 		return false
 	}

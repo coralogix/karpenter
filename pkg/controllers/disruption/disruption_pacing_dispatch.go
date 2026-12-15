@@ -52,6 +52,9 @@ func (c *Controller) dispatchCommands(ctx context.Context, method Method, comman
 
 	results := c.startCommands(ctx, commands, accepted, c.queue.StartCommand)
 	successfulStarts, errs, started := c.collectCommandResults(method, results)
+	if scoreBased, ok := method.(*ScoreBasedConsolidation); ok {
+		scoreBased.allowances.restart(successfulStarts)
+	}
 	if paced {
 		nodeCounts, _ := NodePoolStats(c.cluster, method.Reason())
 		c.disruptionPacing.ChargePass(successfulStarts, nodeCounts)
@@ -159,10 +162,11 @@ func isDisruptionPaced(method Method) bool {
 
 // refreshDisruptionPacing also records NodePool waste, reusing the NodePools that pacing lists.
 func (c *Controller) refreshDisruptionPacing(ctx context.Context) error {
-	nodePools, err := c.refreshDisruptionPacingFrom(ctx, c.kubeClient)
+	nodePools, err := listManagedNodePools(ctx, c.kubeClient, c.cloudProvider)
 	if err != nil {
-		return err
+		return fmt.Errorf("listing managed NodePools, %w", err)
 	}
+	c.applyDisruptionPacing(nodePools)
 	c.recordNodePoolWaste(nodePools)
 	// The reason affects only the disrupting counts, which pacing doesn't use.
 	nodeCounts, _ := NodePoolStats(c.cluster, v1.DisruptionReasonUnderutilized)
@@ -175,19 +179,22 @@ func (c *Controller) refreshDisruptionPacingForAdmission(ctx context.Context) er
 	if reader == nil {
 		reader = c.kubeClient
 	}
-	_, err := c.refreshDisruptionPacingFrom(ctx, reader)
-	return err
+	return c.refreshDisruptionPacingFrom(ctx, reader)
 }
 
-func (c *Controller) refreshDisruptionPacingFrom(ctx context.Context, reader client.Reader) ([]*v1.NodePool, error) {
+func (c *Controller) refreshDisruptionPacingFrom(ctx context.Context, reader client.Reader) error {
 	nodePools, err := listManagedNodePools(ctx, reader, c.cloudProvider)
 	if err != nil {
-		return nil, fmt.Errorf("listing managed NodePools, %w", err)
+		return fmt.Errorf("listing managed NodePools, %w", err)
 	}
+	c.applyDisruptionPacing(nodePools)
+	return nil
+}
+
+func (c *Controller) applyDisruptionPacing(nodePools []*v1.NodePool) {
 	if c.disruptionPacing.Refresh(nodePools, c.recorder) {
 		c.cluster.MarkUnconsolidated()
 	}
-	return nodePools, nil
 }
 
 func listManagedNodePools(ctx context.Context, reader client.Reader, cp cloudprovider.CloudProvider) ([]*v1.NodePool, error) {

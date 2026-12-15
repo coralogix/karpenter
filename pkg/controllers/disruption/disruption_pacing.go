@@ -371,14 +371,6 @@ func parsePacingRate(raw string) (disruptionPacingRate, error) {
 	return disruptionPacingRate{minNodesPerMinute: lower, percentOfNodesPerMinute: percent, maxNodesPerMinute: upper}, nil
 }
 
-func parsePositiveFloat(raw string) (float64, error) {
-	value, err := strconv.ParseFloat(raw, 64)
-	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value <= 0 {
-		return 0, fmt.Errorf("rate must be finite and positive")
-	}
-	return value, nil
-}
-
 func parsePacingCap(raw string) (int, error) {
 	cap, err := strconv.Atoi(raw)
 	if err != nil || cap <= 0 {

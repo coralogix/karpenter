@@ -17,6 +17,7 @@ limitations under the License.
 package disruption
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math/rand"
@@ -52,10 +53,11 @@ func NodePoolUsesScoreBasedConsolidation(np *v1.NodePool) bool {
 
 type ScoreBasedConsolidation struct {
 	consolidation
+	allowances *consolidationAllowances
 }
 
 func NewScoreBasedConsolidation(c consolidation) *ScoreBasedConsolidation {
-	return &ScoreBasedConsolidation{consolidation: c}
+	return &ScoreBasedConsolidation{consolidation: c, allowances: newConsolidationAllowances(c.clock)}
 }
 
 func (s *ScoreBasedConsolidation) ShouldDisrupt(ctx context.Context, cn *Candidate) bool {
@@ -94,7 +96,7 @@ func (s *ScoreBasedConsolidation) ComputeCommands(ctx context.Context, _ map[str
 	defer func() {
 		// A failed pass writes no decision log; the controller reports the error.
 		if err == nil {
-			logScoreDecision(ctx, choice, stats, filtered, snapshot.wasteByNodePool, snapshot.scoringInputs, searchDuration)
+			logScoreDecision(ctx, choice, stats, filtered, s.allowances, snapshot.scoringInputs, searchDuration)
 		}
 	}()
 
@@ -128,29 +130,38 @@ func (s *ScoreBasedConsolidation) ComputeCommands(ctx context.Context, _ map[str
 	if err != nil {
 		return []Command{}, err
 	}
-	choice.Chosen, choice.BatchSimulations = selectMove(ctx, evaluator, s.recorder, choice.Kept, batchable)
+	choice = selectMove(ctx, evaluator, s.recorder, choice.Kept, batchable, s.allowances.allowance)
 	if choice.Chosen.Move == nil {
+		// Every kept move passing validation means nothing ran only because NodePools wait for allowance. They are searched
+		// again when the cluster changes, or at least every 5 minutes, when the cluster state expires.
+		if lo.EveryBy(choice.Kept, func(m *move) bool { return m.Validation == validationPassed }) &&
+			stats.canMarkConsolidated(len(filtered.Eligible), filtered.blocked()) {
+			s.markConsolidated()
+		}
 		return []Command{}, nil
 	}
 	trace.SpanFromContext(ctx).SetAttributes(attribute.Int("rank", choice.rank()), attribute.String("kind", string(choice.Chosen.Kind)))
 	return choice.Chosen.splitBySource(), nil
 }
 
-// filteredCandidates are the candidates a pass searches, and how many of the rest budgets, pacing and new-pod protection
-// removed. PacingBlockedPools also lists paced pools whose candidates were all empty and so stayed eligible.
 type filteredCandidates struct {
 	Eligible           []*Candidate
 	BudgetBlocked      int
 	PacingHeld         int
 	WithNewPods        int
 	BudgetBlockedPools []string
+	// PacingBlockedPools also lists paced pools whose candidates were all empty and so stayed eligible.
 	PacingBlockedPools []string
 }
 
-// blocked says whether budgets, pacing or new-pod protection held back any candidate, so a later pass may find a move
-// without the cluster changing.
+// blocked says whether budgets, pacing, waiting for allowance or new-pod protection held back any candidate, so a later
+// pass may find a move without the cluster changing.
 func (f filteredCandidates) blocked() bool {
 	return len(f.BudgetBlockedPools) > 0 || len(f.PacingBlockedPools) > 0 || f.WithNewPods > 0
+}
+
+func sourcePools(sources []*Candidate) []string {
+	return lo.Uniq(lo.Map(sources, func(c *Candidate, _ int) string { return c.NodePool.Name }))
 }
 
 func (s *ScoreBasedConsolidation) filterCandidates(snapshot clusterSnapshot) filteredCandidates {
@@ -254,24 +265,64 @@ type moveChoice struct {
 	Chosen           validatedMove
 	Kept             []*move
 	BatchSimulations int
+	// Waiting holds each NodePool whose best move is not affordable, with its share of that move's eviction cost.
+	Waiting map[string]float64
 }
 
-// selectMove chooses the highest-scoring validated move, keeping search order among equal scores. A chosen move without
-// a new node is grown into a batch move, which replaces it. It returns the joint simulations batch growth ran.
-func selectMove(ctx context.Context, evaluator moveEvaluator, recorder events.Recorder, kept, batchable []*move) (validatedMove, int) {
+// selectMove chooses, among the affordable options, the one with the most gain: a validated move, or a batch move grown
+// from the highest-scoring validated move without a new node. Every source NodePool of an option can
+// afford its best move. A NodePool whose best move is not affordable waits.
+func selectMove(ctx context.Context, evaluator moveEvaluator, recorder events.Recorder, kept, batchable []*move, allowance allowanceFunc) moveChoice {
+	choice := moveChoice{Kept: kept}
 	passed := lo.Filter(kept, func(m *move, _ int) bool { return m.Validation == validationPassed })
-	best := lo.MaxBy(passed, func(a, b *move) bool { return a.ValidationScore.Score > b.ValidationScore.Score })
-	if best == nil {
-		return validatedMove{}, 0
+	slices.SortStableFunc(passed, func(a, b *move) int { return cmp.Compare(b.ValidationScore.Score, a.ValidationScore.Score) })
+	var affording sets.Set[string]
+	affording, choice.Waiting = pickBestMoves(passed, allowance)
+	fromAffording := func(sources []*Candidate) bool { return affording.HasAll(sourcePools(sources)...) }
+	options := lo.FilterMap(passed, func(m *move, _ int) (validatedMove, bool) {
+		return m.validated(), fromAffording(m.Command.Candidates) && affordable(calculateEvictionCostPerPool(m.Command.Candidates), allowance)
+	})
+	if seed, ok := lo.Find(options, func(m validatedMove) bool { return len(m.Command.Replacements) == 0 }); ok {
+		additions := lo.Filter(batchable, func(m *move, _ int) bool { return fromAffording(m.Command.Candidates) })
+		var batch validatedMove
+		batch, choice.BatchSimulations = growBatchMove(ctx, evaluator, seed, additions, allowance)
+		options = append(options, batch)
 	}
-	chosen := best.validated()
-	simulations := 0
-	if len(chosen.Command.Replacements) == 0 {
-		chosen, simulations = growBatchMove(ctx, evaluator, best, batchable)
+	if len(options) == 0 {
+		return choice
 	}
-	chosen.Command.EmitCandidateEvents(recorder)
-	ScoreBasedMovesSelectedTotal.Inc(map[string]string{moveKindLabel: string(chosen.Kind)})
-	return chosen, simulations
+	best := options[0]
+	for _, option := range options[1:] {
+		if option.Score.GainVCPUe > best.Score.GainVCPUe+gainTolerance {
+			best = option
+		}
+	}
+	choice.Chosen = best
+	best.Command.EmitCandidateEvents(recorder)
+	ScoreBasedMovesSelectedTotal.Inc(map[string]string{moveKindLabel: string(best.Kind)})
+	return choice
+}
+
+// pickBestMoves returns the NodePools that can afford their best move, and the share each other NodePool waits for.
+func pickBestMoves(passed []*move, allowance allowanceFunc) (sets.Set[string], map[string]float64) {
+	best := map[string]*move{}
+	for _, m := range passed {
+		for _, c := range m.Command.Candidates {
+			if b, ok := best[c.NodePool.Name]; !ok || m.ValidationScore.Score > b.ValidationScore.Score {
+				best[c.NodePool.Name] = m
+			}
+		}
+	}
+	affording := sets.New[string]()
+	waiting := map[string]float64{}
+	for pool, m := range best {
+		if shares := calculateEvictionCostPerPool(m.Command.Candidates); affordable(shares, allowance) {
+			affording.Insert(pool)
+		} else {
+			waiting[pool] = shares[pool]
+		}
+	}
+	return affording, waiting
 }
 
 // rank is the chosen move's position by search score. A batch move ranks as the kept move it was built from.
